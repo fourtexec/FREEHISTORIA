@@ -1,4 +1,3 @@
-import {localOrder} from './shared/orders.js';
 import {workshop} from './workshop.js';
 import {dateLabel} from './shared/calendar.js';
 import {intervalOptions,planControls,bindPlan,setupBoardTools,showInvitation} from './strategy.js';
@@ -9,15 +8,16 @@ import {multiplayer} from './multiplayer.js';
 import {provider,providerSettings,resolvePersonalOrder} from './provider.js';
 import {worldAt,gameWorld} from './shared/world.js';
 import {dossier} from './dossier.js';
-import { actions, difficulties, objectives, mapYearFor, nationName, scenarios, validateYear, yearName } from './shared/game.js';
-import { requestId as makeId, apiUrl, configure, createGame, freeOrders, refreshCapabilities, initStore, listGames, nextTurn, readGame } from './store.js';
+import { actions, difficulties, mapYearFor, nationName, scenarios, validateYear, yearName } from './shared/game.js';
+import { requestId as makeId, apiUrl, configure, createGame, deleteGame, freeOrders, refreshCapabilities, initStore, listGames, nextTurn, readGame, remoteGames } from './store.js';
 import { icon } from './icons.js';
 import { drawMap } from './map.js';
+import {newsPanel} from './news.js';
 
 const $ = id => document.getElementById(id);
 const main = $('main'), dialog = $('dialog');
 const esc = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let catalog, activePage, renderId = 0, status = 'local', messageTimer;
+let catalog, activePage, renderId = 0, status = 'local', messageTimer, openNewsAfterTurn=false;
 const navItems = [['games','games','Игры'],['home','play','Сценарии'],['atlas','layers','Атлас'],['multi','people','Мультиплеер']];
 function notify(message) {
   clearTimeout(messageTimer);
@@ -35,9 +35,9 @@ function chrome(page) {
   $('topbar').innerHTML='<a class="brand" href="#welcome"><i>'+icon('globe',23)+'</i> FreeHISTORIA</a><nav class="main-nav" aria-label="Главная навигация">'+navItems.map(([key,ic,label])=>'<a href="#'+key+'" '+(current===key?'aria-current="page"':'')+'>'+icon(ic,17)+'<span>'+label+'</span></a>').join('')+'</nav><div class="tools"><button id="account-menu" class="account-pill">'+esc(account?.username||'Войти')+'</button><button id="connection" class="status"><i class="'+status+'"></i>'+({local:'Локальная игра',online:'API подключён',offline:'API недоступен',checking:'Проверка API'}[status])+'</button><details class="settings-menu"><summary aria-label="Параметры игры">'+icon('sliders')+'</summary><div><button id="ai-settings">ИИ-провайдер</button><button id="theme-switch">Сменить тему</button><button id="settings">Подключение</button><button id="about">О проекте</button></div></details></div>';
   $('account-menu').onclick=openAccount;
   $('theme-switch').onclick=async()=>{try{await setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');}catch(e){notify(e.message);}};
-  $('ai-settings').onclick=()=>providerSettings(dialogBody,()=>{dialog.close();route();notify('Настройки ИИ обновлены.');});
+  $('ai-settings').onclick=()=>providerSettings(dialogBody,()=>{dialog.close();route();notify('Настройки ИИ обновлены.');},()=>route());
   $('settings').onclick = ()=>settings(); $('connection').onclick = ()=>settings();
-  $('about').onclick = ()=>dialogBody('О проекте','<p>FreeHISTORIA — бесплатная пошаговая стратегия на основе Open Historia. Выберите год и державу, принимайте решения и ведите летопись своей кампании.</p><p>Календарь и модель территориальных событий предоставлены Open Historia. Датированные границы предоставлены Cliopatria, обзорные карты — Historical Basemaps. Карты 2025 и 2026 годов используют Geo Countries и Country Boundary Map. Современные регионы взяты из Country State City. Сведения о правителях предоставляет Wikidata. Живопись и карта Ортелия представлены в собрании Wikimedia Commons.</p><div class="resource-links"><a href="./CREDITS.md">Авторы и источники ↗</a><a href="./freehistoria-source.tar.gz" download>Скачать исходный код</a><a href="./LICENSE">Лицензия AGPL-3.0</a></div>');
+  $('about').onclick = ()=>dialogBody('О проекте','<p>FreeHISTORIA — бесплатная пошаговая стратегия на основе Open Historia. Выберите год и державу, принимайте решения и следите за новостями кампании.</p><p>Календарь и модель территориальных событий предоставлены Open Historia. Датированные границы предоставлены Cliopatria, обзорные карты — Historical Basemaps. Карты 2025 и 2026 годов используют Geo Countries и Country Boundary Map. Современные регионы взяты из Country State City. Сведения о правителях предоставляет Wikidata. Живопись и карта Ортелия представлены в собрании Wikimedia Commons.</p><div class="resource-links"><a href="./CREDITS.md">Авторы и источники ↗</a><a href="./freehistoria-source.tar.gz" download>Скачать исходный код</a><a href="./LICENSE">Лицензия AGPL-3.0</a></div>');
 
 }
 async function connectionStatus() {
@@ -46,7 +46,18 @@ async function connectionStatus() {
     try { await refreshCapabilities(); if (url===apiUrl()) status='online'; } catch { if (url===apiUrl()) status='offline'; }
   } else status='local';
   chrome(activePage);
-  if ((freeOrders || provider()) && $('action') && !$('action').querySelector('[value="order"]')) $('action').add(new Option('Свой приказ · ИИ','order'));
+  const action=$('action'),ai=Boolean(provider()||(freeOrders&&remoteGames()));
+  if(action){
+    for(const value of ['order','skip']){
+      const option=action.querySelector('[value="'+value+'"]');
+      if(option&&!ai)option.remove();
+      else if(option)option.textContent=value==='order'?'Свой приказ · ИИ':'Пропустить время · ИИ';
+    }
+    if(!ai&&['order','skip'].includes(action.value)){
+      action.value=action.options[0]?.value||'';
+      $('orderText').hidden=true;$('orderText').value='';$('orderText').required=false;
+    }
+  }
 }
 function openAccount(){
   accountDialog({open:dialogBody,settings:()=>settings(true),done:()=>{dialog.close();applyTheme();route();}});
@@ -188,7 +199,24 @@ async function games(version) {
     const term=$('game-search').value.trim().toLocaleLowerCase('ru');
     const rows=saved.filter(g=>[g.title,nationName(g.nation),g.nation].join(' ').toLocaleLowerCase('ru').includes(term));
     if($('sort-games').value==='turns')rows.sort((a,b)=>b.turn-a.turn);
-    $('game-list').innerHTML=rows.map(g=>'<a href="#game/'+encodeURIComponent(g.id)+'"><span class="tile-icon">'+icon('flag')+'</span><div><b>'+esc(g.title||nationName(g.nation))+'</b><small>'+esc(nationName(g.nation))+' · Старт '+yearName(g.startYear)+' · Ход '+g.turn+'</small></div><strong>'+dateLabel(g.date,g.year)+'</strong>'+arrow+'</a>').join('')||'<p>Кампании не найдены.</p>';
+    $('game-list').innerHTML=rows.map(g=>{
+      const title=g.title||nationName(g.nation);
+      return '<div class="save-row"><a href="#game/'+encodeURIComponent(g.id)+'"><span class="tile-icon">'+icon('flag')+'</span><div><b>'+esc(title)+'</b><small>'+esc(nationName(g.nation))+' · Старт '+yearName(g.startYear)+' · Ход '+g.turn+'</small></div><strong>'+dateLabel(g.date,g.year)+'</strong>'+arrow+'</a><button type="button" class="game-delete" data-game="'+esc(g.id)+'" aria-label="Удалить кампанию '+esc(title)+'" title="Удалить кампанию">'+icon('trash',16)+'</button></div>';
+    }).join('')||'<p>Кампании не найдены.</p>';
+    for(const button of $('game-list').querySelectorAll('.game-delete')){
+      button.onclick=async()=>{
+        const game=saved.find(g=>g.id===button.dataset.game);
+        if(!game||!confirm('Удалить кампанию «'+(game.title||nationName(game.nation))+'»? Это действие необратимо.'))return;
+        button.disabled=true;
+        try{
+          await deleteGame(game.id);
+          if(version!==renderId)return;
+          saved.splice(saved.indexOf(game),1);
+          notify('Кампания удалена.');
+          if(saved.length)filter();else await route();
+        }catch(e){button.disabled=false;notify(e.message);}
+      };
+    }
   }
   $('game-search').oninput=filter;$('sort-games').onchange=filter;filter();
 }
@@ -210,35 +238,91 @@ function atlas(startYear) {
   };
   $('atlasForm').onsubmit=e=>{e.preventDefault();render();};render();
 }
+function cheatForm(game){
+  const world=gameWorld(game,catalog),members=game.members||[];
+  const targets=world.nations.filter(n=>n!==game.nation&&!members.includes(n))
+    .map(id=>({id,name:nationName(id)})).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
+  return `<form id="cheat-form"><p class="hint">Ручная аннексия для одиночной игры. Регион или вся держава переходит под вашу власть без затрат; ход при этом завершается. На карте частично аннексированные державы отмечены штриховкой.</p>
+    <label>Держава<select name="target">${options(targets)}</select></label>
+    <label>Регион<select name="region"><option value="">Вся держава</option></select></label>
+    <p class="hint" id="cheat-hint"></p><p class="error" role="alert"></p>
+    <button class="primary" ${targets.length?'':'disabled'}>Аннексировать</button></form>`;
+}
+function bindCheat(game,id){
+  const form=$('cheat-form');if(!form)return;
+  const target=form.elements.target,region=form.elements.region,hint=$('cheat-hint'),error=form.querySelector('.error'),button=form.querySelector('button');
+  const regions=new Map(),taken=new Set((game.annexedRegions||[]).filter(entry=>entry&&typeof entry.region==='string').map(entry=>entry.from+'\u0000'+entry.region.toLocaleLowerCase('ru')));
+  for(const row of gameWorld(game,catalog).records){
+    if(!regions.has(row.nation))regions.set(row.nation,new Set());
+    for(const name of row.regions||[])if(name&&!taken.has(row.nation+'\u0000'+name.toLocaleLowerCase('ru')))regions.get(row.nation).add(name);
+  }
+  const sync=()=>{
+    region.replaceChildren(new Option('Вся держава',''));
+    const list=[...(regions.get(target.value)||[])].sort((a,b)=>a.localeCompare(b,'ru'));
+    for(const name of list)region.add(new Option(name,name));
+    hint.textContent=list.length?'Можно выбрать регион или аннексировать всю державу.':'У этой державы нет списка регионов — доступна аннексия целиком.';
+  };
+  target.onchange=sync;sync();
+  form.onsubmit=async e=>{
+    e.preventDefault();if(!target.value)return;
+    button.disabled=true;error.textContent='';
+    try{
+      await nextTurn(id,{action:'annex',target:target.value,...(region.value?{region:region.value}:{}),interval:$('interval')?.value||'year',expectedTurn:game.turn},catalog);
+      await route();
+    }catch(err){error.textContent=err.message;if(err.message.includes('обновлена')){await route();notify(err.message);}}
+    finally{button.disabled=false;}
+  };
+}
 async function campaign(id,version) {
   main.innerHTML='<p>Загрузка кампании…</p>';
   const game=await readGame(id);if(version!==renderId)return;
   const name=esc(nationName(game.nation));
-  const turn='<form id="turnForm" ><p class="hint">Решение на '+yearName(game.year)+'</p><label for="action">Действие</label><select id="action">'+Object.entries(actions).map(([key,a])=>'<option value="'+key+'">'+a.title+'</option>').join('')+'<option value="local-order">Свой приказ · бесплатно</option>'+((freeOrders||provider())?'<option value="order">Свой приказ · ИИ</option>':'')+'</select><textarea id="orderText" aria-label="Свободный приказ" maxlength="1000" rows="4" placeholder="Ваш приказ…" hidden></textarea><p class="hint" id="effect"></p><div id="targetField"><label for="target">Держава</label><select id="target">'+options(nationOptions(game.startYear,game))+'</select><small id="relation"></small></div>'+planControls+'<label>Продвинуть время<select id="interval">'+intervalOptions+'</select></label><p class="error" role="alert"></p><button type="submit" class="primary">Завершить ход '+arrow+'</button></form>';
+  const news=newsPanel(game.news,esc,'После ИИ-приказа здесь появятся новости.');
+  const ai=Boolean(provider()||(freeOrders&&remoteGames()));
+  const playable=Object.entries(actions).filter(([,a])=>!a.cheat);
+  const aiOptions=ai?'<option value="order">Свой приказ · ИИ</option><option value="skip">Пропустить время · ИИ</option>':'';
+  const turn='<form id="turnForm" ><p class="hint">Решение на '+yearName(game.year)+'</p><label for="action">Действие</label><select id="action">'+playable.map(([key,a])=>'<option value="'+key+'">'+a.title+'</option>').join('')+aiOptions+'</select>'+(ai?'':'<p class="hint">Свободные приказы и пропуск времени недоступны: ИИ не подключён. <button type="button" id="ai-setup" class="text-action">Настроить или разблокировать ключ</button></p>')+'<textarea id="orderText" aria-label="Свободный приказ" maxlength="1000" rows="4" placeholder="Ваш приказ…" hidden></textarea><p class="hint" id="effect"></p><p class="ai-status" id="turn-ai-status" role="status" aria-live="polite" hidden><i aria-hidden="true"></i><span></span></p><div id="targetField"><label for="target">Держава</label><select id="target">'+options(nationOptions(game.startYear,game))+'</select><small id="relation"></small></div>'+planControls+'<label>Продвинуть время<select id="interval">'+intervalOptions+'</select></label><p class="error" role="alert"></p><button type="submit" class="primary">Завершить ход '+arrow+'</button></form>';
   const stats=[['Казна',game.treasury],['Стабильность',game.stability],['Влияние',game.influence],['Дороги',game.roads||0],['Академии',game.academies||0]].map(([l,n])=>'<div><small>'+l+'</small><strong>'+n+'</strong></div>').join('');
-  const history=(game.briefing?'<p>'+esc(game.briefing)+'</p>':'')+(game.objective&&game.objective!=='free'?'<p><b>Цель · '+esc(objectives[game.objective])+'</b>'+(game.achieved?' · выполнена':'')+'</p>':'')+'<ol>'+[...game.history].reverse().map(e=>'<li><time>'+dateLabel(e.date,e.year)+'</time><div><b>'+esc(actions[e.action]?.title)+'</b>'+(e.order?'<p>«'+esc(e.order)+'»</p>':'')+'<p>'+esc(e.text)+'</p></div></li>').join('')+'<li><time>'+yearName(game.startYear)+'</time><div><b>Начало кампании</b><p>Вы возглавили державу «'+name+'».</p></div></li></ol>';
-  main.innerHTML=board({name,date:dateLabel(game.date,game.year),summary:(game.title?esc(game.title)+' · ':'')+'Ход '+game.turn,turn,stats,history});
+  main.innerHTML=board({name,date:dateLabel(game.date,game.year),summary:(game.title?esc(game.title)+' · ':'')+'Ход '+game.turn,turn,stats,news,cheats:cheatForm(game)});
   const show=bindBoard(main);
-  const sync=()=>{const action=$('action').value;$('orderText').hidden=!['local-order','order'].includes(action);$('orderText').required=!$('orderText').hidden;$('effect').textContent=actions[action]?.detail || (action==='local-order'?'Движок распознаёт торговлю, реформы, дипломатию, унию, дороги, академии и помощь жителям.':'Модель истолкует приказ как торговлю, реформу, посольство или унию.');$('targetField').hidden=!['diplomacy','unite','local-order'].includes(action);$('relation').textContent='Текущие отношения · '+(game.relations.find(r=>r.nation===$('target').value)?.value ?? 25)+' / 100';};
+  if(openNewsAfterTurn){openNewsAfterTurn=false;show('news');}
+  bindCheat(game,id);
+  $('ai-setup')?.addEventListener('click',()=>providerSettings(dialogBody,()=>{dialog.close();route();notify('Настройки ИИ обновлены.');},()=>route()));
+  const sync=()=>{if(!ai&&['order','skip'].includes($('action').value))$('action').value=playable[0][0];const action=$('action').value;$('orderText').hidden=action!=='order';$('orderText').required=action==='order';if(action!=='order')$('orderText').value='';$('effect').textContent=actions[action]?.detail || (action==='order'?'Модель истолкует приказ как торговлю, реформу, посольство, унию или аннексию.':action==='skip'?'ИИ придумает новости и действия за пропущенный период; они будут обработаны как ход.':'');$('targetField').hidden=!['diplomacy','unite'].includes(action);$('relation').textContent='Текущие отношения · '+(game.relations.find(r=>r.nation===$('target').value)?.value ?? 25)+' / 100';};
   $('action').onchange=sync;$('target').onchange=sync;sync();
   showInvitation($('turnForm'),game,esc);
-  const getOrder=()=>$('action').value==='local-order'?localOrder($('orderText').value,$('target').value):{action:$('action').value,target:$('target').value,text:$('action').value==='order'?$('orderText').value:''};
+  const getOrder=()=>({action:$('action').value,target:$('target').value,text:$('action').value==='order'?$('orderText').value:''});
   const planner=bindPlan($('turnForm'),'fh.plan.'+id+'.'+game.turn,getOrder);
   $('turnForm').onsubmit=async e=>{
     e.preventDefault();const form=e.target;const btn=form.querySelector('[type=submit]');btn.disabled=true;
-    try {const order=await resolvePersonalOrder(game,{...planner.order(),interval:$('interval').value,expectedTurn:game.turn},catalog);await nextTurn(id,order,catalog);planner.clear();await route();}
-    catch(err){form.querySelector('.error').textContent=err.message;if(err.message.includes('обновлена')){await route();notify(err.message);}}finally{btn.disabled=false;}
+    const aiStatus=$('turn-ai-status');
+    const showAiStatus=text=>{
+      if(!aiStatus)return;
+      aiStatus.hidden=!text;
+      const label=aiStatus.querySelector('span');
+      if(label)label.textContent=text;
+    };
+    try {
+      const chosen={...planner.order(),interval:$('interval').value,expectedTurn:game.turn};
+      showAiStatus(chosen.action==='skip'?'ИИ обрабатывает пропуск времени…':chosen.action==='order'?'ИИ истолковывает приказ…':'');
+      const order=await resolvePersonalOrder(game,chosen,catalog);
+      const wantsNews=chosen.action==='order'||chosen.action==='skip'||order.action==='plan';
+      await nextTurn(id,order,catalog);
+      if(wantsNews)openNewsAfterTurn=true;
+      planner.clear();await route();
+    }
+    catch(err){showAiStatus('');form.querySelector('.error').textContent=err.message;if(err.message.includes('обновлена')){await route();notify(err.message);}}finally{showAiStatus('');btn.disabled=false;}
   };
   const historic=worldAt(game.year,catalog);
-  dossier($('game-dossier'),historic,game.nation);
+  dossier($('game-dossier'),historic,game.nation,game);
   let focus;
   function inspect(target){
     if(version!==renderId)return;
-    dossier($('game-dossier'),historic,target);show('country');
+    dossier($('game-dossier'),historic,target,game);show('country');
     if([...$('target').options].some(o=>o.value===target)){$('target').value=target;sync();}
   }
   const nations=gameWorld(game,catalog).nations;
-  setupBoardTools(main,{game,catalog,nations,partners:nations.filter(n=>n!==game.nation&&!game.members.includes(n)),onFind:n=>{focus?.(n);inspect(n);}});
+  setupBoardTools(main,{game,catalog,nations,partners:nations.filter(n=>n!==game.nation&&!game.members.includes(n)),onFind:n=>{focus?.(n);inspect(n);},chat:ai&&Boolean(remoteGames()),provider:provider()});
   focus=await drawMap($('map'),game,inspect);
 }
 async function route() {
@@ -247,7 +331,7 @@ async function route() {
   try {
     if(activePage==='welcome'){welcome();return;}
     if(['multi','join','room'].includes(activePage)){
-      const ui=multiplayer({main,catalog,esc,settings,openAccount,current:()=>version===renderId});
+      const ui=multiplayer({main,catalog,esc,settings,openAccount,notify,current:()=>version===renderId});
       if(activePage==='room')await ui.room(id);else await ui.hub(activePage==='join'?id:'',new URLSearchParams(search).get('server'),activePage==='multi'?Number(id):undefined);
     }else if(activePage==='game')await campaign(id,version);
     else if(activePage==='games')await games(version);

@@ -1,35 +1,14 @@
-import {scrypt,createHash,randomBytes,randomUUID,timingSafeEqual,createCipheriv,createDecipheriv} from 'node:crypto';
-import {readFileSync,writeFileSync} from 'node:fs';
+import {scrypt,createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
+import {unlinkSync} from 'node:fs';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
-import {buildPayload} from '../shared/provider.js';
 import {captchaService} from './captcha.js';
-import {allowedEndpoint} from './relay.js';
 
 const derive=promisify(scrypt);
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const fail=(status,message)=>Object.assign(Error(message),{status});
 const defaults={theme:'dark',storage:'server',match:{minYear:'',maxYear:'',billing:'any',seats:1}};
 
-function vault(folder){
-  const path=join(folder,'provider.key');
-  try{writeFileSync(path,randomBytes(32),{mode:0o600,flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}
-  const key=readFileSync(path);
-  if(key.length!==32)throw Error('Повреждён серверный ключ provider.key.');
-  return {
-    seal(data,id){
-      const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv);
-      cipher.setAAD(Buffer.from(id));
-      const bytes=Buffer.concat([cipher.update(JSON.stringify(data),'utf8'),cipher.final()]);
-      return Buffer.concat([iv,cipher.getAuthTag(),bytes]).toString('base64');
-    },
-    open(value,id){
-      const bytes=Buffer.from(value,'base64'),cipher=createDecipheriv('aes-256-gcm',key,bytes.subarray(0,12));
-      cipher.setAAD(Buffer.from(id));cipher.setAuthTag(bytes.subarray(12,28));
-      return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(28)),cipher.final()]).toString());
-    }
-  };
-}
 export function matchFilter(input={}){
   const num=value=>value===''||value==null?'':Number(value);
   const x={minYear:num(input.minYear),maxYear:num(input.maxYear),seats:Number(input.seats??1),billing:input.billing??'any'};
@@ -38,12 +17,36 @@ export function matchFilter(input={}){
     !Number.isInteger(x.seats)||x.seats<1||x.seats>15)throw fail(400,'Проверьте годы, оплату и количество свободных мест.');
   return x;
 }
+const box=value=>value&&typeof value==='object'&&
+  typeof value.iv==='string'&&value.iv.length<=64&&/^[A-Za-z0-9+/]+={0,2}$/.test(value.iv)&&
+  typeof value.data==='string'&&value.data.length<=16384&&/^[A-Za-z0-9+/]+={0,2}$/.test(value.data);
+export function vaultEnvelope(value){
+  if(value===null)return null;
+  const {v,kdf,wrap,payload}=value&&typeof value==='object'?value:{};
+  if(v!==1||!kdf||typeof kdf.salt!=='string'||kdf.salt.length>64||!/^[A-Za-z0-9+/]+={0,2}$/.test(kdf.salt)||
+    !Number.isInteger(kdf.iterations)||kdf.iterations<100000||kdf.iterations>1000000||!box(wrap)||!box(payload))
+    throw fail(400,'Некорректное хранилище ключа.');
+  const envelope={v:1,kdf:{salt:kdf.salt,iterations:kdf.iterations},wrap:{iv:wrap.iv,data:wrap.data},payload:{iv:payload.iv,data:payload.data}};
+  if(JSON.stringify(envelope).length>65536)throw fail(413,'Хранилище ключа слишком велико.');
+  return envelope;
+}
 export function accountService(db,folder,captcha=captchaService(db)){
-  const secrets=vault(folder);
-  db.exec(`CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,login TEXT UNIQUE,username TEXT,salt TEXT,pw TEXT,settings TEXT,provider TEXT,provider_version TEXT);
+  db.exec(`CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,login TEXT UNIQUE,username TEXT,salt TEXT,pw TEXT,settings TEXT);
     CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,account TEXT,expires INTEGER);
     CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
-    CREATE TABLE IF NOT EXISTS auth_limits(scope TEXT PRIMARY KEY,n INTEGER,expires INTEGER);`);
+    CREATE TABLE IF NOT EXISTS auth_limits(scope TEXT PRIMARY KEY,n INTEGER,expires INTEGER);
+    CREATE TABLE IF NOT EXISTS vaults(account TEXT PRIMARY KEY,envelope TEXT NOT NULL,updated INTEGER NOT NULL);`);
+  // Серверная копия ключа больше не используется: удаляем старые колонки и файл.
+  const columns=db.prepare('PRAGMA table_info(accounts)').all().map(column=>column.name);
+  let migrated=false;
+  for(const name of ['provider','provider_version'])if(columns.includes(name)){
+    migrated=true;
+    try{db.exec(`ALTER TABLE accounts DROP COLUMN ${name}`);}
+    catch(err){db.prepare(`UPDATE accounts SET ${name}=NULL`).run();console.error(`Не удалось удалить accounts.${name}:`,err.message);}
+  }
+  if(migrated){try{db.exec('VACUUM');}catch(err){console.error('Не удалось очистить старые страницы SQLite:',err.message);}}
+  try{unlinkSync(join(folder,'provider.key'));}
+  catch(err){if(err.code!=='ENOENT')console.error('Не удалось удалить provider.key:',err.message);}
   const user=id=>db.prepare('SELECT * FROM accounts WHERE id=?').get(id);
   function limit(scope,max){
     const now=Date.now();
@@ -53,12 +56,7 @@ export function accountService(db,folder,captcha=captchaService(db)){
   }
   function profile(id){
     const row=user(id);
-    let provider=null;
-    if(row.provider){
-      const {key,...settings}=secrets.open(row.provider,id);
-      provider=settings;
-    }
-    return {id,username:row.username,settings:JSON.parse(row.settings),provider};
+    return {id,username:row.username,settings:JSON.parse(row.settings)};
   }
   async function authenticate(action,body,ip){
     limit('auth:'+ip,40);
@@ -72,7 +70,7 @@ export function accountService(db,folder,captcha=captchaService(db)){
     let id;
     if(action==='register'){
       id='account:'+randomUUID();
-      const result=db.prepare('INSERT OR IGNORE INTO accounts VALUES(?,?,?,?,?,?,NULL,NULL)').run(id,login,name,salt,pw.toString('hex'),JSON.stringify(defaults));
+      const result=db.prepare('INSERT OR IGNORE INTO accounts VALUES(?,?,?,?,?,?)').run(id,login,name,salt,pw.toString('hex'),JSON.stringify(defaults));
       if(!result.changes)throw fail(409,'Имя уже занято.');
     }else{
       if(!existing || !timingSafeEqual(pw,Buffer.from(existing.pw,'hex')))throw fail(401,'Неверное имя или пароль.');
@@ -102,30 +100,22 @@ export function accountService(db,folder,captcha=captchaService(db)){
       settings.storage=body.storage;
     }
     if(body.match!==undefined)settings.match=matchFilter(body.match);
-    let encrypted=row.provider,version=row.provider_version;
-    if(body.provider!==undefined){
-      if(body.provider===null){encrypted=null;version=null;}
-      else {
-        const cfg={};
-        for(const key of ['type','url','model','header','prefix','template','path','key'])if(typeof body.provider[key]==='string')cfg[key]=body.provider[key];
-        if(!['chat','gemini','anthropic','custom'].includes(cfg.type)||!cfg.model?.trim()||!cfg.key?.trim()||cfg.key.length>4096)throw fail(400,'Укажите протокол, модель и ключ.');
-        cfg.transport='relay';
-        const {url}=buildPayload(cfg,'');
-        if(!allowedEndpoint(url))throw fail(400,'Добавьте адрес провайдера в PROVIDER_ENDPOINTS сервера.');
-        encrypted=secrets.seal(cfg,id);version=randomUUID();
-      }
-    }
-    db.prepare('UPDATE accounts SET settings=?,provider=?,provider_version=? WHERE id=?').run(JSON.stringify(settings),encrypted,version,id);
+    db.prepare('UPDATE accounts SET settings=? WHERE id=?').run(JSON.stringify(settings),id);
     return profile(id);
   }
   return {owner,profile,update,authenticate,
     challenge(ip){limit('captcha:'+ip,80);return captcha.issue(ip);},
     logout(token){db.prepare('DELETE FROM sessions WHERE hash=?').run(digest(token));},
-    version(id){return user(id)?.provider_version;},
-    provider(id,version){
-      const row=user(id);
-      if(!row?.provider || (version && row.provider_version!==version))throw fail(409,'Настройки провайдера изменились. Выберите обычное действие.');
-      return secrets.open(row.provider,id);
+    vault(id){
+      const row=db.prepare('SELECT envelope FROM vaults WHERE account=?').get(id);
+      return row?JSON.parse(row.envelope):null;
+    },
+    setVault(id,value){
+      const envelope=vaultEnvelope(value);
+      if(envelope===null)db.prepare('DELETE FROM vaults WHERE account=?').run(id);
+      else db.prepare('INSERT INTO vaults VALUES(?,?,?) ON CONFLICT(account) DO UPDATE SET envelope=excluded.envelope,updated=excluded.updated')
+        .run(id,JSON.stringify(envelope),Date.now());
+      return envelope;
     }
   };
 }

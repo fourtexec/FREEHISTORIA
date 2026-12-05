@@ -14,6 +14,7 @@ export function messageStore(db){
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
     },
-    list:(scope,game,sender,recipient)=>list.all(scope,game,sender,recipient,recipient,sender).reverse()
+    list:(scope,game,sender,recipient)=>list.all(scope,game,sender,recipient,recipient,sender).reverse(),
+    remove:(scope,game)=>db.prepare('DELETE FROM messages WHERE scope=? AND game=?').run(scope,game)
   };
 }

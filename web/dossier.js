@@ -42,7 +42,7 @@ function line(parent,tag,text) {
 function link(parent,name,href) {
   const a=line(parent,'a',name);a.href=href;a.target='_blank';a.rel='noopener noreferrer';
 }
-export function dossier(parent,world,nation) {
+export function dossier(parent,world,nation,game=null) {
   parent.replaceChildren();
   const panel=document.createElement('div');parent.append(panel);
   line(panel,'h3','Историческая справка · '+yearName(world.year));
@@ -67,6 +67,10 @@ export function dossier(parent,world,nation) {
     if(r.parent)line(panel,'p','Входит в состав: '+r.parent);
   }
   line(panel,'p',regions.size?'Состав по атласу: '+[...regions].map(nationName).join(', '):'В атласе нет перечня составных территорий для этой записи.');
+  const annexed=game?.annexedRegions||[];
+  const mine=annexed.filter(entry=>entry.from===nation);
+  if(nation===game?.nation&&annexed.length)line(panel,'p','Аннексированные регионы: '+annexed.map(entry=>entry.region+' ('+nationName(entry.from)+')').join(', ')+'.');
+  else if(mine.length)line(panel,'p','Под вашим контролем: '+mine.map(entry=>entry.region).join(', ')+'.');
   if(source){
     link(panel,source.mapLabel+' ↗',source.geometryUrl);
     link(panel,'Country State City ↗',source.directoryUrl);

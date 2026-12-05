@@ -1,5 +1,6 @@
-import {messageText,diplomaticReply} from './shared/diplomacy.js';
+import {messageText} from './shared/diplomacy.js';
 import { newGame, playTurn } from './shared/game.js';
+import {lock as lockVault,restore as restoreVault} from './vault.js';
 
 const prefix = 'freehistoria.v1.';
 export let account=null;
@@ -21,18 +22,18 @@ export async function restoreAccount(){
   const base=endpoint;
   try{
     const profile=await request('',undefined,'me');
-    if(base===endpoint){account=profile;applyTheme();}
+    if(base===endpoint){account=profile;applyTheme();restoreVault(profile.id);}
   }catch(e){if(e.status===401)localStorage.removeItem(prefix+'session.'+base);else throw e;}
 }
 export async function authenticate(action,input){
   const base=endpoint;
   const result=await request('/'+action,input,'auth');
   if(base!==endpoint)throw Error('Подключение изменилось.');
-  localStorage.setItem(sessionKey(),result.token);account=result.profile;applyTheme();
+  localStorage.setItem(sessionKey(),result.token);account=result.profile;applyTheme();restoreVault(result.profile.id);
 }
 export async function signOut(){
   await request('/logout',{},'auth');
-  localStorage.removeItem(sessionKey());account=null;applyTheme();
+  localStorage.removeItem(sessionKey());account=null;lockVault();applyTheme();
 }
 export function challenge(){return request('/challenge',undefined,'auth');}
 export async function saveSettings(patch){
@@ -41,10 +42,18 @@ export async function saveSettings(patch){
   if(base===endpoint && id===account?.id)account=result;
   return result;
 }
-export function accountOrder(game,order){
-  const {year,mapYear,mapSource,nation,members,relations,treasury,stability}=game;
-  return request('/order',{game:{year,mapYear,mapSource,nation,members,relations,treasury,stability},order},'me');
+export function accountOrder(game,order,provider){
+  const {year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions}=game;
+  const history=(game.history||[]).slice(-3).map(({date,year:eventYear,action,text})=>({date,year:eventYear,action,text}));
+  return request('/order',{game:{year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history},order,provider},'me');
 }
+export function accountOrders(game,orders,provider){
+  const {year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions}=game;
+  const history=(game.history||[]).slice(-3).map(({date,year:eventYear,action,text})=>({date,year:eventYear,action,text}));
+  return request('/order',{game:{year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history},orders,provider},'me');
+}
+export async function readVault(){return (await request('/vault',undefined,'me')).envelope;}
+export async function writeVault(envelope){return (await request('/vault',{envelope},'me')).envelope;}
 let endpoint = '';
 export let freeOrders = false;
 export const apiUrl = () => endpoint;
@@ -85,11 +94,11 @@ function token() {
   }
   return value;
 }
-async function request(path, body, resource='campaigns') {
+async function request(path, body, resource='campaigns', method) {
   let response;
   try {
     response = await fetch(endpoint + '/v1/' + resource + path, {
-      method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(body?.action==='order'||body?.model===true||path==='/order'||resource==='provider'?65000:10000),
+      method: method || (body ? 'POST' : 'GET'), signal: AbortSignal.timeout(['order','skip'].includes(body?.action)||path.includes('/chat')||path==='/order'||resource==='provider'?130000:10000),
       headers: {Authorization:'Bearer '+token(), ...(body ? {'Content-Type':'application/json'} : {})},
       body: body ? JSON.stringify(body) : undefined
     });
@@ -117,15 +126,22 @@ export async function createGame(input, catalog) {
   if (remoteGames()) return request('', input);
   return save(newGame(input, catalog, input.id));
 }
+export async function deleteGame(id) {
+  if (remoteGames()) return request('/'+encodeURIComponent(id), undefined, 'campaigns', 'DELETE');
+  await navigator.locks.request(localPrefix()+id, () => localStorage.removeItem(localPrefix()+id));
+  return {ok:true,id};
+}
 export async function nextTurn(id, order, catalog) {
   if (remoteGames()) return request('/'+encodeURIComponent(id)+'/turns', order);
   return navigator.locks.request(localPrefix()+id, async () => save(playTurn(await readGame(id), order, catalog)));
 }
 
-export function roomRequest(path='',body) {
+export function roomRequest(path='',body,method) {
   if (!endpoint) throw Error('Подключите общий сервер в настройках.');
-  return request(path,body,'rooms');
+  return request(path,body,'rooms',method);
 }
+
+export function authToken(){return token();}
 
 export function relayRequest(body) {
   if (!endpoint) throw Error('Для этого режима подключите игровой сервер.');
@@ -140,19 +156,12 @@ export function requestId() {
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
 }
 
-export async function conversation(game,partner,catalog,text,room=false,model=false){
+export async function conversation(game,partner,text,room=false,provider=null){
   const path='/'+encodeURIComponent(game.id)+'/chat?'+new URLSearchParams({partner});
-  const body=text===undefined?undefined:{text:messageText(text),model};
+  const body=text===undefined?undefined:{text:messageText(text),...(provider?{provider}:{})};
   if(room)return roomRequest(path,body);
   if(remoteGames())return request(path,body);
-  const key='freehistoria.chat.'+JSON.stringify([localPrefix(),game.id,partner]);
-  const read=()=>JSON.parse(localStorage.getItem(key)||'[]');
-  if(!body)return read();
-  return navigator.locks.request(key,()=>{
-    const reply=diplomaticReply(game,partner,body.text,catalog);
-    const logs=read().concat({sender:game.nation,text:body.text},{sender:partner,text:reply}).slice(-100);
-    localStorage.setItem(key,JSON.stringify(logs));return logs;
-  });
+  throw Error('Чат с державами доступен только с моделью. Подключите сервер и настройте ИИ-провайдера.');
 }
 
 export const presetRequest=(path='',body)=>request(path,body,'presets');

@@ -40,13 +40,15 @@ export async function drawMap(canvas,game,onSelect) {
   if(!canvas.isConnected)return;
   let layer='political',showNames=true,showRelief=true;
   const relations=new Map((game.relations||[]).map(r=>[r.nation,r.value]));
+  const annexed=new Set((game.annexedRegions||[]).map(entry=>entry.from));
   const shapes=list.map(([name,p])=>{
     const hash=Array.from(name).reduce((a,c)=>(a*31+c.charCodeAt(0))>>>0,0);
     const seat=game.players?.findIndex(player=>player.nation===name||player.members.includes(name))??-1;
     const own=name && (name===game.nation||game.members?.includes(name));
+    const partial=Boolean(name&&annexed.has(name)&&!own);
     const relation=relations.get(name)||25;
     const diplomaticColor=own?'#dab16d':!name?'#dbd5be':relation>=75?'#7aa980':relation>=50?'#83abbf':'#a8adb0';
-    return {name,diplomaticColor,path:new Path2D(p),box:name && (board||onSelect)?labelBox(p):null,
+    return {name,partial,diplomaticColor,path:new Path2D(p),box:name && (board||onSelect)?labelBox(p):null,
       color:own?'#d17d57':seat>=0?['#5684b2','#936daf','#57948a','#a18f53'][seat%4]:name?palette[hash%palette.length]:'#dbd5be'};
   });
   const labels=shapes.filter(s=>s.box?.area>0).sort((a,b)=>b.box.area-a.box.area);
@@ -65,10 +67,20 @@ export async function drawMap(canvas,game,onSelect) {
     ctx.setTransform(unit,0,0,unit,dx,dy);
     ctx.strokeStyle='#3c4340';ctx.lineWidth=Math.max(.025,.74/unit);
     for(const s of shapes){ctx.fillStyle=layer==='relations'?s.diplomaticColor:s.color;ctx.fill(s.path,'evenodd');ctx.stroke(s.path);}
+    if(layer==='political'){
+      for(const s of shapes.filter(shape=>shape.partial)){
+        ctx.save();ctx.clip(s.path,'evenodd');
+        ctx.strokeStyle='#d17d57';ctx.globalAlpha=.65;ctx.lineWidth=Math.max(.12,1.2/unit);
+        for(let x=-40;x<420;x+=3.5){ctx.beginPath();ctx.moveTo(x,-40);ctx.lineTo(x+90,230);ctx.stroke();}
+        ctx.restore();
+      }
+    }
     if(showRelief && relief.complete && relief.naturalWidth){
       ctx.save();ctx.globalCompositeOperation='soft-light';ctx.globalAlpha=.55;ctx.drawImage(relief,0,0,360,180);ctx.restore();
     }
     ctx.setTransform(1,0,0,1,0,0);
+    const annexNote=board?.querySelector('[data-annex]');
+    if(annexNote)annexNote.hidden=layer!=='political'||!shapes.some(shape=>shape.partial);
     if(!showNames)return;
     const occupied=[];
     for(const s of labels){

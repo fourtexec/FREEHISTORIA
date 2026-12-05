@@ -1,4 +1,5 @@
 import {missionByType,nextInvitation} from './envoys.js';
+import {normalizeNews,orderNews} from './news.js';
 export { mapYearFor, validateYear } from './world.js';
 import modern from './modern.json' with {type:'json'};
 import { worldAt, gameWorld, validateYear } from './world.js';
@@ -37,8 +38,12 @@ export const actions = {
   reform: { title: 'Провести реформу', detail: 'Казна −6, стабильность +9' },
   diplomacy: { title: 'Отправить посольство', detail: 'Казна −4, отношения +25, влияние +5' },
   invitation: {title:'Принять предложение посланника',detail:'Условия предложения указаны в сообщении посланника.'},
-  unite: { title: 'Заключить унию', detail: 'Отношения от 75, казна −15. Держава войдёт в союз.' }
+  unite: { title: 'Заключить унию', detail: 'Отношения от 75, казна −15. Держава войдёт в союз.' },
+  wait: { title: 'Переждать', detail: 'Продвинуть время без решений и затрат.' },
+  annex: { title: 'Аннексировать территорию', detail: 'Чит: регион или целая держава переходит под вашу власть без затрат.', cheat: true }
 };
+const actionAliases={annexation:'annex','annex-region':'annex',annex_region:'annex',annexRegion:'annex'};
+export const normalizeAction = action => actionAliases[action] || action;
 export const difficulties = {
   sandbox: ['Песочница',100,85], easy: ['Лёгкая',65,75], normal: ['Обычная',40,60],
   hard: ['Сложная',25,50], severe: ['Кризис',10,35]
@@ -53,18 +58,21 @@ export function newGame({ year, nation, title='', difficulty='normal', briefing=
   const [,treasury,stability]=difficulties[difficulty];
   const {mapYear,mapSource} = worldAt(year,catalog);
   return { id, title:title.trim(), difficulty, briefing, objective, date:january(year), nation: nation.trim(), startYear: year, year, mapYear, mapSource,
-    turn: 0, treasury, stability, influence: 20, relations: [], members: [], history: [] };
+    turn: 0, treasury, stability, influence: 20, relations: [], members: [], annexedRegions: [], history: [] };
 }
-export function playTurn(previous, { action, target, expectedTurn, orders, interval, text, narrative }, catalog, excludedNations=[]) {
+export function playTurn(previous, { action, target, region, expectedTurn, orders, interval, text, narrative, news: incomingNews }, catalog, excludedNations=[]) {
   if (expectedTurn !== previous.turn) throw Error('Кампания уже обновлена. Загрузите последний ход.');
-  const plan=action==='plan'?orders:[{action,target,text,narrative}];
+  const plan=action==='plan'?orders:[{action,target,region,text,narrative}];
   if(!Array.isArray(plan)||plan.length<1||plan.length>6)throw Error('На ход можно запланировать от одного до шести решений.');
   const game=structuredClone(previous);
+  game.annexedRegions=Array.isArray(game.annexedRegions)?game.annexedRegions:[];
   game.date=advanceDate(previous.date||january(previous.year),interval);
   game.year=gameDateYear(game.date);
   game.turn++;
-  for(const order of plan){
-    if(!order||!Object.hasOwn(actions,order.action))throw Error('Выберите действие.');
+  for(const raw of plan){
+    if(!raw||typeof raw!=='object')throw Error('Выберите действие.');
+    const order={...raw,action:normalizeAction(raw.action)};
+    if(!Object.hasOwn(actions,order.action))throw Error('Выберите действие.');
     if(order.action==='invitation' && excludedNations.includes(game.invitation?.nation))throw Error('Держава посланника больше недоступна.');
     applyAction(game,order,catalog);
   }
@@ -79,17 +87,69 @@ export function playTurn(previous, { action, target, expectedTurn, orders, inter
   if(!game.achieved && achieved[game.objective]===true){
     game.achieved=game.date;game.history.at(-1).text+=' Цель сценария достигнута: '+objectives[game.objective]+'.';
   }
+  let newsValue=incomingNews;
+  if(Array.isArray(newsValue)?!newsValue.length:!newsValue)newsValue=narrative;
+  const aiNews=normalizeNews(newsValue,{turn:game.turn,date:game.date,nation:game.nation});
+  if(!aiNews.length){
+    const fresh=game.history.slice((previous.history||[]).length)
+      .map(event=>event?.text).filter(text=>typeof text==='string'&&text.trim()).join(' ').trim();
+    if(fresh)aiNews.push(...normalizeNews(fresh,{turn:game.turn,date:game.date,nation:game.nation,source:'order'}));
+  }
+  game.news=[...orderNews(previous.news),...aiNews].slice(-60);
   return game;
 }
-function applyAction(game,{action,target,text:order,narrative},catalog){
-  const name = nationName(target);
+const regionKey=value=>String(value??'').trim().toLocaleLowerCase('ru');
+function annexTarget(game,target,region,catalog){
+  const world=gameWorld(game,catalog);
+  let source=typeof target==='string'?target.trim():'';
+  let wanted=typeof region==='string'?region.trim():'';
+  if(['all','whole','вся держава','целиком','вся страна'].includes(regionKey(wanted)))wanted='';
+  if(source && !world.nations.includes(source)){
+    if(wanted)throw Error('Выберите державу на карте.');
+    wanted=source;source='';
+  }
+  if(!source && wanted){
+    const nations=[...new Set(world.records.filter(row=>(row.regions||[]).some(name=>regionKey(name)===regionKey(wanted))).map(row=>row.nation))];
+    if(nations.length>1)throw Error('Уточните державу: регион с таким названием есть у нескольких держав.');
+    if(nations.length===1)source=nations[0];
+  }
+  if(!source)throw Error(wanted?'Регион не найден на карте.':'Выберите державу для аннексии.');
+  if(source===game.nation||(game.members||[]).includes(source))throw Error('Эта держава уже под вашей властью.');
+  const regions=[...new Set(world.records.filter(row=>row.nation===source).flatMap(row=>row.regions||[]).filter(Boolean))];
+  if(!wanted)return {source,region:null,regions};
+  const match=regions.find(name=>regionKey(name)===regionKey(wanted));
+  if(!match)throw Error('У державы «'+nationName(source)+'» нет такого региона.');
+  if((game.annexedRegions||[]).some(entry=>entry.from===source&&regionKey(entry.region)===regionKey(match)))throw Error('Этот регион уже аннексирован.');
+  return {source,region:match,regions};
+}
+function applyAction(game,{action,target,region,text:order,narrative},catalog){
+  let name = nationName(target);
   const mission=action==='invitation'?missionByType(game.invitation?.type):null;
   if(action==='invitation' && (!mission||game.members.includes(game.invitation.nation)))throw Error('Сейчас нет доступного предложения посланника.');
-  const cost = { invitation:mission?.cost, trade: 0, reform: 6, diplomacy: 4, unite: 15, infrastructure:12, academy:10, relief:10 }[action];
+  const cost = { invitation:mission?.cost, trade: 0, reform: 6, diplomacy: 4, unite: 15, infrastructure:12, academy:10, relief:10, wait:0, annex:0 }[action];
   if (cost > game.treasury) throw Error('Для этого решения недостаточно средств.');
   game.treasury -= cost;
   let text, impact = {};
-  if(action==='invitation'){
+  if(action==='annex'){
+    const found=annexTarget(game,target,region,catalog);
+    target=found.source;name=nationName(target);
+    if(found.region){
+      region=found.region;
+      impact=scriptedImpactFields({impactRows:[{type:'transfer',regions:[found.region],from:target,to:game.nation}]});
+      game.annexedRegions.push({from:target,region:found.region,turn:game.turn});
+      const left=found.regions.filter(item=>!game.annexedRegions.some(entry=>entry.from===target&&regionKey(entry.region)===regionKey(item)));
+      text='Регион «'+found.region+'» державы «'+name+'» перешёл под вашу власть.';
+      if(!left.length&&!game.members.includes(target)){
+        game.members.push(target);
+        text+=' Все земли державы теперь входят в ваш союз.';
+      }
+    }else{
+      impact=scriptedImpactFields({impactRows:[{type:'annex',polity:target,to:game.nation}]});
+      game.members.push(...impact.impacts.regionTransfers.map(change=>change.fromCode));
+      game.members=[...new Set(game.members)];
+      text='Держава «'+name+'» аннексирована. Её земли теперь отмечены на карте цветом вашего государства.';
+    }
+  }else if(action==='invitation'){
     game.treasury+=mission.returns;game.stability+=mission.stability;game.influence+=mission.influence;
     const foreign=nationName(game.invitation.nation);
     text=mission.title+' · '+foreign+'. Делегации выполнили договор. Доход '+mission.returns+', влияние +'+mission.influence+', стабильность +'+mission.stability+'.';
@@ -98,6 +158,8 @@ function applyAction(game,{action,target,text:order,narrative},catalog){
     game.treasury += 9+2*(game.roads||0);
     game.influence++;
     text = 'Новые торговые соглашения пополнили казну и укрепили влияние державы.';
+  } else if(action==='wait'){
+    text='Время прошло без решительных действий.';
   } else if(action==='infrastructure'){
     game.roads=(game.roads||0)+1;text='Торговцы получили новую дорожную сеть. Доход торгового решения вырос до '+(9+2*game.roads)+' монет.';
   } else if(action==='academy'){
@@ -128,7 +190,8 @@ function applyAction(game,{action,target,text:order,narrative},catalog){
   }
   game.stability = Math.max(0, Math.min(100, game.stability));
   game.influence = Math.min(100, game.influence);
-  game.history.push({date:game.date, year:game.year, turn:game.turn, action, ...impact,
+  game.history.push({date:game.date, year:game.year, turn:game.turn, action,
+    ...(typeof region==='string'&&region.trim()?{region:region.trim().slice(0,160)}:{}), ...impact,
     ...(typeof order==='string'&&order.trim()?{order:order.trim().slice(0,1000)}:{}),
     text:(typeof narrative==='string'&&narrative.trim()?narrative.trim().slice(0,1200)+' ':'')+text});
 }

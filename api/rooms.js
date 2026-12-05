@@ -1,10 +1,11 @@
 import {messageText} from '../shared/diplomacy.js';
 import {intervals} from '../shared/calendar.js';
 import { gameWorld } from '../shared/world.js';
+import { providerConfig } from '../shared/provider.js';
 import { randomBytes, randomUUID, randomInt } from 'node:crypto';
-import { newGame, playTurn } from '../shared/game.js';
+import { newGame, playTurn, normalizeAction } from '../shared/game.js';
 import {matchFilter} from './accounts.js';
-import { interpretOrder, providerOrder } from './advisor.js';
+import { envoyReply, interpretOrder } from './advisor.js';
 
 const fail = (code, message) => Object.assign(new Error(message), {status: code});
 const requireName = value => {
@@ -12,15 +13,68 @@ const requireName = value => {
   return value.trim();
 };
 
-export function roomService(db, catalog, accounts,messages) {
+export function roomService(db, catalog, accounts,messages,events=null) {
   db.exec(`CREATE TABLE IF NOT EXISTS rooms (
       id TEXT PRIMARY KEY, invite TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, state TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS room_players (
       room TEXT NOT NULL, owner TEXT NOT NULL, seat INTEGER NOT NULL,
       PRIMARY KEY(room,owner), UNIQUE(room,seat));
     CREATE TABLE IF NOT EXISTS match_requests(owner TEXT, request TEXT, room TEXT, PRIMARY KEY(owner,request));
-    CREATE TABLE IF NOT EXISTS room_ai(room TEXT, revision INTEGER, created INTEGER, PRIMARY KEY(room,revision));
+    CREATE TABLE IF NOT EXISTS room_ai(room TEXT, revision INTEGER, created INTEGER, completed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room,revision));
+    CREATE TABLE IF NOT EXISTS room_orders(
+      id TEXT PRIMARY KEY, room TEXT NOT NULL, round INTEGER NOT NULL, seat INTEGER NOT NULL,
+      text TEXT NOT NULL, created INTEGER NOT NULL, batch TEXT);
     CREATE INDEX IF NOT EXISTS my_rooms ON room_players(owner);`);
+  let orderColumns=db.prepare('PRAGMA table_info(room_orders)').all().map(column=>column.name);
+  if(orderColumns.length&&!orderColumns.includes('round')){
+    db.exec(`ALTER TABLE room_orders RENAME TO room_orders_old;
+      CREATE TABLE room_orders(
+        id TEXT PRIMARY KEY, room TEXT NOT NULL, round INTEGER NOT NULL, seat INTEGER NOT NULL,
+        text TEXT NOT NULL, created INTEGER NOT NULL, batch TEXT);
+      INSERT OR IGNORE INTO room_orders(id,room,round,seat,text,created)
+        SELECT o.id,o.room,COALESCE(json_extract(r.state,'$.round'),0),o.seat,o.text,o.created
+        FROM room_orders_old o JOIN rooms r ON r.id=o.room AND r.revision=o.revision;
+      DROP TABLE room_orders_old;`);
+    orderColumns=db.prepare('PRAGMA table_info(room_orders)').all().map(column=>column.name);
+  }
+  if(orderColumns.length&&!orderColumns.includes('batch'))db.exec('ALTER TABLE room_orders ADD COLUMN batch TEXT');
+  const orderSql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='room_orders'").get()?.sql||'';
+  if(/UNIQUE\s*\(\s*room\s*,\s*round\s*,\s*seat\s*\)/i.test(orderSql)){
+    db.exec(`ALTER TABLE room_orders RENAME TO room_orders_old;
+      CREATE TABLE room_orders(
+        id TEXT PRIMARY KEY, room TEXT NOT NULL, round INTEGER NOT NULL, seat INTEGER NOT NULL,
+        text TEXT NOT NULL, created INTEGER NOT NULL, batch TEXT);
+      INSERT INTO room_orders(id,room,round,seat,text,created,batch)
+        SELECT id,room,round,seat,text,created,batch FROM room_orders_old;
+      DROP TABLE room_orders_old;`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS room_orders_pending ON room_orders(room,round,seat,created)');
+  const roomAiColumns=db.prepare('PRAGMA table_info(room_ai)').all().map(column=>column.name);
+  if(!roomAiColumns.includes('completed'))db.exec('ALTER TABLE room_ai ADD COLUMN completed INTEGER NOT NULL DEFAULT 0');
+  if(roomAiColumns.some(name=>!['room','revision','created','completed'].includes(name))){
+    db.exec(`ALTER TABLE room_ai RENAME TO room_ai_old;
+      CREATE TABLE room_ai(room TEXT, revision INTEGER, created INTEGER, completed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room,revision));
+      INSERT OR IGNORE INTO room_ai(room,revision,created,completed)
+        SELECT room,revision,created,completed FROM room_ai_old;
+      DROP TABLE room_ai_old;`);
+  }
+  // В комнатах не должно оставаться старых полей с ключом провайдера.
+  for(const row of db.prepare('SELECT id,state FROM rooms').all()){
+    try{
+      const state=JSON.parse(row.state);
+      if(!('provider' in state)&&!('providerVersion' in state)&&!('sponsor' in state)&&!('sponsorReady' in state))continue;
+      delete state.provider;
+      delete state.providerVersion;
+      delete state.sponsor;
+      delete state.sponsorReady;
+      db.prepare('UPDATE rooms SET state=? WHERE id=?').run(JSON.stringify(state),row.id);
+    }catch{/* повреждённое состояние обработает обычное чтение комнаты */}
+  }
+  // После перезапуска незавершённых запросов нет: снимаем старые блокировки хода.
+  db.prepare('DELETE FROM room_ai WHERE completed=0').run();
+  // Ключ хозяина не хранится в комнате: запрос выполняет его браузер.
+  const presence=new Map();
+  const pendingBatches=new Map();
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); db.exec('COMMIT'); return result; }
@@ -28,18 +82,76 @@ export function roomService(db, catalog, accounts,messages) {
   }
   const byId = id => db.prepare('SELECT * FROM rooms WHERE id=?').get(id);
   const seatOf = (id, owner) => db.prepare('SELECT seat FROM room_players WHERE room=? AND owner=?').get(id,owner)?.seat;
-  function view(row, seat) {
-    const {providerVersion,...state}=JSON.parse(row.state);
-    const aiUsed=state.billing==='host'?db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=?').get(row.id).n:0;
-    const aiSent=state.billing==='host'&&Boolean(db.prepare('SELECT 1 FROM room_ai WHERE room=? AND revision=?').get(row.id,row.revision));
-    return {...state, aiUsed, aiSent, id: row.id, revision: row.revision, seat, invite: row.invite};
+  const ownerOf = (id, seat) => db.prepare('SELECT owner FROM room_players WHERE room=? AND seat=?').get(id,seat)?.owner;
+  function hostOnline(id){
+    const owner=ownerOf(id,0);
+    return Boolean(owner&&presence.get(id)?.get(owner)?.ready);
   }
-  function update(row, state, seat, paid=false) {
-    const changes = db.prepare(`UPDATE rooms SET state=?, revision=revision+1 WHERE id=? AND revision=?
-      AND (? OR NOT EXISTS(SELECT 1 FROM room_ai WHERE room=rooms.id AND revision=rooms.revision AND created>?))`)
-      .run(JSON.stringify(state), row.id, row.revision, Number(paid), Date.now()-65000).changes;
+  function setPresence(room,owner,online,ready=false){
+    const seat=seatOf(room,owner);
+    if(seat===undefined)return;
+    const wasHostOnline=hostOnline(room);
+    let owners=presence.get(room);
+    if(!owners)presence.set(room,owners=new Map());
+    const entry=owners.get(owner)||{count:0,ready:0};
+    if(online){
+      entry.count++;
+      if(ready)entry.ready++;
+    }else{
+      entry.count=Math.max(0,entry.count-1);
+      if(ready)entry.ready=Math.max(0,entry.ready-1);
+    }
+    if(entry.count||entry.ready)owners.set(owner,entry);
+    else owners.delete(owner);
+    if(!owners.size)presence.delete(room);
+    if(seat===0){
+      events?.emit('room',room);
+      if(hostOnline(room)){
+        // При переподключении хозяина повторяем запрос, который мог потеряться.
+        if(!wasHostOnline)for(const [batch,entry] of pendingBatches)if(entry.room===room)pendingBatches.delete(batch);
+        processBatch(room);
+      }else for(const [batch,entry] of pendingBatches)if(entry.room===room)pendingBatches.delete(batch);
+    }
+  }
+  function cleanAiCalls(room){
+    db.prepare('DELETE FROM room_ai WHERE room=? AND completed=0 AND created<?').run(room,Date.now()-120000);
+  }
+  function aiStats(room,state,seat){
+    cleanAiCalls(room);
+    const round=state.round??0;
+    return {
+      used:db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(room).n,
+      sent:Boolean(db.prepare('SELECT 1 FROM room_orders WHERE room=? AND round=? AND seat=?').get(room,round,seat)),
+      mine:db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=? AND round=? AND seat=?').get(room,round,seat).n,
+      queued:db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=? AND round=?').get(room,round).n
+    };
+  }
+  function view(row, seat) {
+    const state=JSON.parse(row.state);
+    delete state.providerVersion;
+    delete state.provider;
+    delete state.sponsor;
+    delete state.sponsorReady;
+    const skipping=Boolean(state.batch);
+    delete state.batch;
+    const stats=state.billing==='host'?aiStats(row.id,state,seat):{used:0,sent:false,mine:0,queued:0};
+    return {...state, aiUsed:stats.used, aiSent:stats.sent, aiMine:stats.mine, aiQueued:stats.queued,
+      skipping, hostOnline:state.billing==='host'&&hostOnline(row.id),
+      id: row.id, revision: row.revision, seat, invite: row.invite};
+  }
+  function update(row, state, seat) {
+    delete state.providerVersion;
+    delete state.provider;
+    delete state.sponsor;
+    delete state.sponsorReady;
+    const changes = db.prepare('UPDATE rooms SET state=?, revision=revision+1 WHERE id=? AND revision=?')
+      .run(JSON.stringify(state), row.id, row.revision).changes;
     if (!changes) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
-    return view(byId(row.id), seat);
+    const round=Number.isInteger(state.round)?state.round:0,active=Number.isInteger(state.active)?state.active:0;
+    db.prepare('DELETE FROM room_orders WHERE room=? AND (round<? OR (round=? AND seat<?))').run(row.id,round,round,active);
+    const next=view(byId(row.id), seat);
+    events?.emit('room', row.id);
+    return next;
   }
   function addPlayer(state, body) {
     const name = requireName(body.name);
@@ -51,6 +163,85 @@ export function roomService(db, catalog, accounts,messages) {
   }
   function requireAccount(owner){
     if(!owner.startsWith('account:'))throw fail(401,'Для новой сетевой игры войдите в аккаунт.');
+  }
+  function positionFor(row,state,seat){
+    const player=state.players[seat];
+    return {...player,id:row.id,objective:state.objective,date:state.date,year:state.year,mapYear:state.mapYear,mapSource:state.mapSource,turn:state.round,history:[]};
+  }
+  function chatGame(state,seat){
+    const player=state.players[seat];
+    return {nation:player.nation,date:state.date,year:state.year,briefing:state.briefing||'',
+      relations:player.relations||[],members:player.members||[],history:state.history||[]};
+  }
+  function applyOrder(row,state,seat,text,ai,body=null){
+    const player=state.players[seat];
+    const position=positionFor(row,state,seat);
+    const order=ai||body;
+    const orders=order.action==='plan'?order.orders:[order];
+    if(!Array.isArray(orders)||orders.length>6||orders.some(item=>!item||typeof item!=='object'))throw fail(400,'Некорректный план хода.');
+    for(const item of orders){
+      const action=normalizeAction(item.action);
+      if(action==='skip')throw fail(400,'Пропуск времени оформляется ИИ-приказом.');
+      if(action==='annex'&&state.players.some(p=>p.nation===item.target))throw fail(400,'Державы игроков нельзя аннексировать в комнате.');
+      const occupied=state.players.some(p=>p.members.includes(item.target));
+      if(['unite','diplomacy'].includes(action)&&occupied)throw fail(409,'Эта территория уже входит в союз.');
+      if(action==='unite'&&state.players.some(p=>p.nation===item.target))throw fail(400,'Державы игроков сохраняют независимость.');
+    }
+    const excluded=state.players.flatMap(p=>[p.nation,...p.members]);
+    const clean=orders.map(({action,target,text,region})=>({action:normalizeAction(action),target,text,region}));
+    const next=playTurn(position,{action:order.action,target:order.target,text,orders:clean,news:order.news,narrative:order.narrative,interval:state.interval,expectedTurn:state.round},catalog,excluded);
+    for(const field of ['treasury','influence','stability','relations','members','roads','academies','invitation','achieved'])player[field]=next[field];
+    for(const item of orders)if(item.action==='diplomacy'){
+      const partner=state.players.find(p=>p.nation===item.target);
+      if(partner){
+        const value=next.relations.find(r=>r.nation===partner.nation).value;
+        partner.relations=partner.relations.filter(r=>r.nation!==player.nation).concat({nation:player.nation,value});
+      }
+    }
+    const event=next.history[0];
+    if(ai)event.text=(ai.narrative?ai.narrative+' ':'')+event.text;
+    state.history.push(...next.history.map(e=>({...e,nation:player.nation})));
+    state.news=[...(state.news||[]),...next.news].slice(-60);
+    state.active=(seat+1)%state.players.length;
+    if(state.active===0){state.year=next.year;state.date=next.date;state.round++;delete state.batch;}
+    return update(row,state,seat);
+  }
+  function processBatch(room){
+    const row=byId(room);
+    if(!row)return;
+    const state=JSON.parse(row.state);
+    if(state.billing!=='host'||state.phase!=='playing'||!state.batch||!hostOnline(room))return;
+    if(state.batch.round!==state.round){
+      state.batch=null;
+      try{update(row,state,0);}catch{events?.emit('room',room);}
+      return;
+    }
+    const orders=db.prepare('SELECT * FROM room_orders WHERE room=? AND round=? AND seat=? ORDER BY created,rowid')
+      .all(room,state.round,state.active);
+    if(!orders.length){
+      applyOrder(row,state,state.active,'',null,{action:'wait'});
+      processBatch(room);
+      return;
+    }
+    const batchId=orders.find(order=>order.batch)?.batch||randomUUID();
+    if(orders.some(order=>!order.batch))db.prepare('UPDATE room_orders SET batch=? WHERE room=? AND round=? AND seat=?')
+      .run(batchId,room,state.round,state.active);
+    const pending=pendingBatches.get(batchId);
+    if(pending&&Date.now()-pending.at<130000)return;
+    pendingBatches.set(batchId,{room,at:Date.now()});
+    events?.emit('ai',{room,request:{id:batchId,round:state.round,revision:row.revision,seat:state.active,
+      orders:orders.map(order=>order.text),game:{...positionFor(row,state,state.active),history:[]}}});
+  }
+  function abortBatch(room,batchId){
+    pendingBatches.delete(batchId);
+    db.prepare('UPDATE room_orders SET batch=NULL WHERE room=? AND batch=?').run(room,batchId);
+    const fresh=byId(room);
+    if(!fresh){events?.emit('room',room);return;}
+    try{
+      const state=JSON.parse(fresh.state);
+      state.batch=null;
+      update(fresh,state,0);
+    }catch{events?.emit('room',room);}
   }
   function available(owner,input,random=false){
     requireAccount(owner);
@@ -73,7 +264,7 @@ export function roomService(db, catalog, accounts,messages) {
     db.prepare('INSERT INTO room_players VALUES (?,?,?)').run(row.id,owner,seat);
     return update(row,state,seat);
   }
-  return async function rooms({id, operation, method, owner, body, since, params}) {
+  async function rooms({id, operation, method, owner, body, since, params}) {
     if(id==='discover' && !operation && method==='GET')return available(owner,Object.fromEntries(params));
     if(id==='match' && !operation && method==='POST')return transaction(()=>{
       requireAccount(owner);
@@ -93,7 +284,7 @@ export function roomService(db, catalog, accounts,messages) {
       return db.prepare(`SELECT r.id,r.state,p.seat FROM rooms r JOIN room_players p ON p.room=r.id
         WHERE p.owner=? ORDER BY r.rowid DESC`).all(owner).map(row=>{
         const s=JSON.parse(row.state);
-        return {id:row.id,title:s.title,year:s.year,phase:s.phase,nation:s.players[row.seat].nation,count:s.players.length};
+        return {id:row.id,title:s.title,year:s.year,phase:s.phase,nation:s.players[row.seat].nation,count:s.players.length,seat:row.seat};
       });
     }
     if (!id && method === 'POST') return transaction(()=>{
@@ -110,11 +301,10 @@ export function roomService(db, catalog, accounts,messages) {
       requireAccount(owner);
       if(gameWorld(game,catalog).nations.length<2)throw fail(400,'В этом году недостаточно держав для комнаты.');
       const aiLimit=billing==='host'?body.aiLimit:0;
-      const providerVersion=billing==='host'?accounts.version(owner):null;
-      if(billing==='host' && (!providerVersion||!Number.isInteger(aiLimit)||aiLimit<1||aiLimit>1000))throw fail(400,'Сохраните провайдера в аккаунте и задайте лимит от 1 до 1000 запросов.');
+      if(billing==='host'&&(!Number.isInteger(aiLimit)||aiLimit<1||aiLimit>1000))throw fail(400,'Задайте лимит ИИ хозяина от 1 до 1000 запросов.');
       const interval=body.interval??'year';
       if(!Object.hasOwn(intervals,interval))throw fail(400,'Выберите длительность раунда.');
-      const state = {title:game.title,briefing:game.briefing,difficulty:game.difficulty,objective:game.objective,interval,date:game.date,requiresAccount:true,visibility,billing,capacity:Math.min(capacity,gameWorld(game,catalog).nations.length),aiLimit,providerVersion,year:game.year,startYear:game.year,mapYear:game.mapYear,mapSource:game.mapSource,
+      const state = {title:game.title,briefing:game.briefing,difficulty:game.difficulty,objective:game.objective,interval,date:game.date,requiresAccount:true,visibility,billing,capacity:Math.min(capacity,gameWorld(game,catalog).nations.length),aiLimit,year:game.year,startYear:game.year,mapYear:game.mapYear,mapSource:game.mapSource,
         phase:'lobby',round:0,active:0,players:[],history:[]};
       addPlayer(state, body);
       const invite=randomBytes(9).toString('hex');
@@ -131,15 +321,100 @@ export function roomService(db, catalog, accounts,messages) {
         nations:state.players.map(p=>p.nation),joined:existing!==undefined};
       return join(row,state,owner,body);
     });
+    if (!operation && method==='DELETE') {
+      const row=byId(id);
+      if(!row)return {ok:true,id};
+      if(seatOf(id,owner)!==0)throw fail(403,'Удалить комнату может только её создатель.');
+      transaction(()=>{
+        db.prepare('DELETE FROM rooms WHERE id=?').run(id);
+        db.prepare('DELETE FROM room_players WHERE room=?').run(id);
+        db.prepare('DELETE FROM match_requests WHERE room=?').run(id);
+        db.prepare('DELETE FROM room_ai WHERE room=?').run(id);
+        db.prepare('DELETE FROM room_orders WHERE room=?').run(id);
+        messages.remove('room',id);
+      });
+      presence.delete(id);
+      for(const [batch,entry] of pendingBatches)if(entry.room===id)pendingBatches.delete(batch);
+      events?.emit('deleted',id);
+      return {ok:true,id};
+    }
     const seat=seatOf(id,owner);
     if (seat===undefined) throw fail(404,'Комната не найдена.');
     const row=byId(id);
     if (method==='GET' && !operation) return String(row.revision)===since ? {revision:row.revision} : view(row,seat);
     if(operation==='chat' && ['GET','POST'].includes(method)){
       const state=JSON.parse(row.state),sender=state.players[seat].nation,partner=params.get('partner');
-      if(sender===partner||!state.players.some(p=>p.nation===partner))throw fail(400,'Выберите другого участника комнаты.');
-      if(method==='POST')messages.append('room',id,sender,partner,messageText(body.text));
+      const playerPartner=state.players.some(p=>p.nation===partner);
+      const occupied=state.players.some(p=>p.nation===partner||(p.members||[]).includes(partner));
+      const aiPartner=!occupied&&gameWorld(state,catalog).nations.includes(partner);
+      if(sender===partner||(!playerPartner&&!aiPartner))throw fail(400,'Выберите участника комнаты или независимую ИИ-державу.');
+      if(method==='POST'){
+        const text=messageText(body.text);
+        if(playerPartner){
+          messages.append('room',id,sender,partner,text);
+        }else{
+          let cfg=null;
+          if(body.provider!==undefined)cfg=providerConfig(body.provider);
+          const reply=await envoyReply(chatGame(state,seat),partner,text,messages.list('room',id,sender,partner),cfg);
+          messages.append('room',id,sender,partner,text,reply);
+        }
+        events?.emit('chat', id);
+      }
       return messages.list('room',id,sender,partner);
+    }
+    if(operation==='ai'){
+      if(method!=='POST')throw fail(405,'Метод не поддерживается.');
+      if(seat!==0)throw fail(403,'ИИ-ответ может отправить только хозяин комнаты.');
+      if(typeof body.request!=='string')throw fail(400,'Не указан ИИ-запрос.');
+      const batchId=body.request;
+      let singleId=null;
+      let batchOrders=db.prepare('SELECT * FROM room_orders WHERE room=? AND batch=? ORDER BY created,rowid').all(id,batchId);
+      if(!batchOrders.length){
+        const single=db.prepare('SELECT * FROM room_orders WHERE id=? AND room=?').get(batchId,id);
+        if(!single)throw fail(409,'ИИ-запрос уже неактуален.');
+        batchOrders=[single];
+        singleId=single.id;
+      }
+      const order=batchOrders[0];
+      if(batchOrders.some(item=>item.round!==order.round||item.seat!==order.seat)){
+        abortBatch(id,batchId);
+        throw fail(409,'ИИ-запрос относится к разным ходам.');
+      }
+      if(body.revision!==row.revision){
+        abortBatch(id,batchId);
+        throw fail(409,'Очередь хода изменилась. ИИ-ответ отклонён.');
+      }
+      const state=JSON.parse(row.state);
+      if(state.phase!=='playing'||state.round!==order.round||state.active!==order.seat){
+        abortBatch(id,batchId);
+        throw fail(409,'Ход уже изменился. ИИ-ответ отклонён.');
+      }
+      if(body.error){
+        abortBatch(id,batchId);
+        throw fail(409,(typeof body.error==='string'?body.error:'Хозяин не смог выполнить ИИ-запрос.').slice(0,300));
+      }
+      const limit=state.aiLimit??12;
+      const used=db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(id).n;
+      if(used>=limit){
+        abortBatch(id,batchId);
+        throw fail(409,'Лимит ИИ хозяина исчерпан.');
+      }
+      try{
+        transaction(()=>{
+          const usedNow=db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(id).n;
+          if(usedNow>=limit)throw fail(409,'Лимит ИИ хозяина исчерпан.');
+          db.prepare('INSERT OR REPLACE INTO room_ai(room,revision,created,completed) VALUES(?,?,?,1)').run(id,row.revision,order.created);
+          applyOrder(row,state,order.seat,batchOrders.map(item=>item.text).join('\n'),body.action);
+          if(singleId)db.prepare('DELETE FROM room_orders WHERE id=?').run(singleId);
+          else db.prepare('DELETE FROM room_orders WHERE room=? AND batch=?').run(id,batchId);
+        });
+      }catch(err){
+        abortBatch(id,batchId);
+        throw err;
+      }
+      pendingBatches.delete(batchId);
+      processBatch(id);
+      return {ok:true};
     }
     if (method!=='POST') throw fail(405,'Метод не поддерживается.');
     if (row.revision!==body.revision) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
@@ -150,59 +425,63 @@ export function roomService(db, catalog, accounts,messages) {
       state.phase='playing';
       return update(row,state,seat);
     }
+    if (operation==='skip') {
+      if (seat!==0) throw fail(403,'Пропуск времени запускает хозяин комнаты.');
+      if (state.phase!=='playing') throw fail(409,'Игра ещё не началась.');
+      if (state.billing!=='host') throw fail(400,'Пропуск времени хозяином доступен только в host-комнате.');
+      if (state.batch) throw fail(409,'Пропуск времени уже идёт.');
+      if (!hostOnline(id)) throw fail(409,'Хозяин должен быть в сети с разблокированным ключом.');
+      state.batch={round:state.round,started:Date.now()};
+      update(row,state,seat);
+      processBatch(id);
+      return view(byId(id),seat);
+    }
     if (operation!=='turns') throw fail(404,'Маршрут не найден.');
-    if (state.phase!=='playing' || state.active!==seat) throw fail(409,'Сейчас ход другого игрока.');
+    if (state.phase!=='playing') throw fail(409,'Игра ещё не началась.');
+    if(state.billing==='host'){
+      if(!['order','skip','annex'].includes(body.action))throw fail(400,'В комнате с ИИ хозяина доступны ИИ-приказы, пропуск времени и аннексия.');
+      let text;
+      if(body.action==='order'){
+        if(typeof body.text!=='string'||!body.text.trim()||body.text.length>1000)throw fail(400,'Введите приказ до 1000 символов.');
+        text=body.text.trim();
+      }else if(body.action==='skip'){
+        const interval=typeof body.interval==='string'?body.interval:state.interval;
+        if(!Object.hasOwn(intervals,interval))throw fail(400,'Выберите интервал пропуска времени.');
+        text='Пропустить время ('+interval+').';
+      }else{
+        const target=typeof body.target==='string'?body.target.trim():'';
+        const region=typeof body.region==='string'?body.region.trim():'';
+        if(!target&&!region)throw fail(400,'Укажите державу или регион для аннексии.');
+        text='Аннексировать '+(region?'регион «'+region+'»':'державу «'+target+'»')+(region&&target?' державы «'+target+'»':'')+'.';
+      }
+      if(state.batch)throw fail(409,'Идёт пропуск времени. Новые приказы пока не принимаются.');
+      const limit=state.aiLimit??12;
+      transaction(()=>{
+        cleanAiCalls(id);
+        const used=db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(id).n;
+        if(used>=limit)throw fail(409,'Лимит ИИ хозяина исчерпан.');
+        db.prepare('INSERT INTO room_orders(id,room,round,seat,text,created) VALUES(?,?,?,?,?,?)')
+          .run(randomUUID(),id,state.round,seat,text,Date.now());
+      });
+      events?.emit('room',id);
+      return {...view(byId(id),seat),queued:true};
+    }
+    if (state.active!==seat) throw fail(409,'Сейчас ход другого игрока.');
     const player=state.players[seat];
     const position={...player,id:row.id,objective:state.objective,date:state.date,year:state.year,mapYear:state.mapYear,mapSource:state.mapSource,turn:state.round,history:[]};
     let ai=null;
-    if(state.billing==='host'){
-      const call=db.prepare('SELECT created FROM room_ai WHERE room=? AND revision=?').get(id,row.revision);
-      if(call && (body.action==='order'||call.created>Date.now()-65000))throw fail(409,'ИИ-запрос этого хода уже отправлен. Дождитесь результата или выполните обычный ход.');
-      if(body.action==='order'){
-        if(typeof body.text!=='string'||!body.text.trim()||body.text.length>1000)throw fail(400,'Введите приказ до 1000 символов.');
-        const host=db.prepare('SELECT owner FROM room_players WHERE room=? AND seat=0').get(id).owner;
-        const cfg=accounts.provider(host,state.providerVersion);
-        transaction(()=>{
-          if(byId(id).revision!==row.revision)throw fail(409,'Ход изменился.');
-          const used=db.prepare('SELECT count(*) AS n FROM room_ai WHERE room=?').get(id).n;
-          if(used>=state.aiLimit)throw fail(409,'Лимит ИИ хозяина исчерпан. Доступны обычные действия.');
-          const reserved=db.prepare('INSERT OR IGNORE INTO room_ai VALUES(?,?,?)').run(id,row.revision,Date.now());
-          if(!reserved.changes)throw fail(409,'Этот ИИ-запрос уже отправлен.');
-        });
-        try{return finish(await providerOrder(cfg,position,body,catalog));}
-        finally{db.prepare('UPDATE room_ai SET created=0 WHERE room=? AND revision=?').run(id,row.revision);}
-      }
-    }else if(body.action==='order'){
-      if(state.billing==='free')throw fail(400,'Эта комната играет без ИИ.');
+    if(body.action==='order'){
+      if(state.billing==='free')throw fail(400,'Истолкуйте приказ своим ключом до отправки хода.');
       ai=await interpretOrder({...position,history:state.history},body,catalog);
     }
-    return finish(ai);
-    function finish(ai){
-      const order=ai || body;
-      const orders=order.action==='plan'?order.orders:[order];
-      if(!Array.isArray(orders)||orders.length>6||orders.some(item=>!item||typeof item!=='object'))throw fail(400,'Некорректный план хода.');
-      for(const order of orders){
-        const occupied=state.players.some(p=>p.members.includes(order.target));
-        if (['unite','diplomacy'].includes(order.action) && occupied) throw fail(409,'Эта территория уже входит в союз.');
-        if (order.action==='unite' && state.players.some(p=>p.nation===order.target)) throw fail(400,'Державы игроков сохраняют независимость.');
-      }
-      const excluded=state.players.flatMap(p=>[p.nation,...p.members]);
-      const clean=orders.map(({action,target,text})=>({action,target,text}));
-      const next=playTurn(position,{action:order.action,target:order.target,text:body.text,orders:clean,interval:state.interval,expectedTurn:state.round},catalog,excluded);
-      for (const field of ['treasury','influence','stability','relations','members','roads','academies','invitation','achieved']) player[field]=next[field];
-      for(const order of orders)if (order.action==='diplomacy') {
-        const partner=state.players.find(p=>p.nation===order.target);
-        if (partner) {
-          const value=next.relations.find(r=>r.nation===partner.nation).value;
-          partner.relations=partner.relations.filter(r=>r.nation!==player.nation).concat({nation:player.nation,value});
-        }
-      }
-      const event=next.history[0];
-      if (ai) event.text=ai.narrative+' '+event.text;
-      state.history.push(...next.history.map(e=>({...e,nation:player.nation})));
-      state.active=(seat+1)%state.players.length;
-      if (state.active===0) {state.year=next.year;state.date=next.date;state.round++;}
-      return update(row,state,seat,state.billing==='host' && Boolean(ai));
-    }
+    return applyOrder(row,state,seat,body.text,ai,body);
+  }
+  rooms.events=events;
+  rooms.presence=setPresence;
+  rooms.snapshot=(id,owner)=>{
+    const seat=seatOf(id,owner),row=byId(id);
+    if(seat===undefined||!row)throw fail(404,'Комната не найдена.');
+    return view(row,seat);
   };
+  return rooms;
 }

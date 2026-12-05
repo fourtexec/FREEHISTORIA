@@ -1,14 +1,17 @@
 import {presetService} from './presets.js';
 import {messageStore} from './messages.js';
-import {messageText,diplomaticReply} from '../shared/diplomacy.js';
+import {messageText,diplomaticPartner} from '../shared/diplomacy.js';
 import {serveSite} from './site.js';
 import { biography } from '../shared/person.js';
 import { providerRelay } from './relay.js';
+import { providerConfig } from '../shared/provider.js';
 import { historyService } from './history.js';
 import { roomService } from './rooms.js';
+import { roomSocketServer } from './websocket.js';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import {isIP} from 'node:net';
-import { interpretOrder, providerOrder, envoyReply } from './advisor.js';
+import { interpretOrder, interpretSkip, providerOrder, providerOrders, envoyReply } from './advisor.js';
 import {accountService} from './accounts.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -28,7 +31,8 @@ const history = historyService(db,catalog);
 const accounts=accountService(db,folder);
 const presets=presetService(db,accounts);
 const messages=messageStore(db);
-const rooms = roomService(db, catalog, accounts,messages);
+const roomEvents=new EventEmitter();
+const rooms = roomService(db, catalog, accounts,messages,roomEvents);
 const port = Number(process.env.API_PORT || 8787);
 const origins = (process.env.ALLOWED_ORIGINS ?? 'https://fourtexec.site,http://localhost:5173,http://127.0.0.1:5173').split(',').map(s => s.trim());
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -64,7 +68,7 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
     }
     if (req.method === 'OPTIONS') {
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
       return send(204);
     }
@@ -82,30 +86,33 @@ const server = http.createServer(async (req, res) => {
     if(auth && req.method==='POST')return send(200,await accounts.authenticate(auth[1],await jsonBody(req),ip));
     const route = /^\/v1\/campaigns(?:\/([^/]+)(?:\/(turns|chat))?)?$/.exec(path);
     const presetRoute=/^\/v1\/presets(?:\/([^/]+)(?:\/(star))?)?$/.exec(path);
-    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat))?)?$/.exec(path);
+    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat|ai|skip))?)?$/.exec(path);
     const relay = path==='/v1/provider' && req.method==='POST';
-    const me=path==='/v1/me',logout=path==='/v1/auth/logout',personalOrder=path==='/v1/me/order';
-    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder) throw fail(404, 'Маршрут не найден.');
+    const me=path==='/v1/me',logout=path==='/v1/auth/logout',personalOrder=path==='/v1/me/order',vault=path==='/v1/me/vault';
+    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder && !vault) throw fail(404, 'Маршрут не найден.');
     const token=(req.headers.authorization||'').replace(/^Bearer /,'');
     if(!req.headers.authorization?.startsWith('Bearer '))throw fail(401,'Требуется вход или ключ игрока.');
     const owner=accounts.owner(token);
     if(presetRoute)return send(200,presets({id:presetRoute[1],op:presetRoute[2],method:req.method,owner,
       input:req.method==='POST'?await jsonBody(req):{},params:new URL(req.url,'http://localhost').searchParams}));
-    if(me||logout||personalOrder){
+    if(me||logout||personalOrder||vault){
       if(!owner.startsWith('account:'))throw fail(401,'Войдите в аккаунт.');
       if(me && req.method==='GET')return send(200,accounts.profile(owner));
       if(me && req.method==='POST')return send(200,accounts.update(owner,await jsonBody(req,32768)));
       if(logout && req.method==='POST'){accounts.logout(token);return send(200,{ok:true});}
+      if(vault && req.method==='GET')return send(200,{envelope:accounts.vault(owner)});
+      if(vault && req.method==='POST')return send(200,{envelope:accounts.setVault(owner,(await jsonBody(req,131072)).envelope)});
       if(personalOrder && req.method==='POST'){
-        const {game,order}=await jsonBody(req,65536);
-        return send(200,await providerOrder(accounts.provider(owner),game,order,catalog));
+        const {game,order,orders,provider}=await jsonBody(req,1048576);
+        if(Array.isArray(orders))return send(200,await providerOrders(providerConfig(provider),game,orders,catalog));
+        return send(200,await providerOrder(providerConfig(provider),game,order,catalog));
       }
       throw fail(405,'Метод не поддерживается.');
     }
     if (relay) return send(200, await providerRelay(await jsonBody(req,131072)));
     if (roomRoute) {
       const result = await rooms({id:roomRoute[1],operation:roomRoute[2],method:req.method,owner,
-        body:req.method==='POST'?await jsonBody(req):{},params:new URL(req.url,'http://localhost').searchParams,since:new URL(req.url,'http://localhost').searchParams.get('since')});
+        body:req.method==='POST'?await jsonBody(req,65536):{},params:new URL(req.url,'http://localhost').searchParams,since:new URL(req.url,'http://localhost').searchParams.get('since')});
       return send(200,result);
     }
     const [, id, turns] = route;
@@ -126,29 +133,34 @@ const server = http.createServer(async (req, res) => {
       return send(201, game);
     }
     if (id) {
+      if (!turns && req.method === 'DELETE') {
+        const removed = db.prepare('DELETE FROM campaigns WHERE id=? AND owner=?').run(id, owner);
+        if (removed.changes) messages.remove('solo', id);
+        return send(200, { ok: true, id });
+      }
       if (!load(id)) throw fail(404, 'Кампания не найдена.');
       if (!turns && req.method === 'GET') return send(200, JSON.parse(load(id).state));
       if(turns==='chat' && ['GET','POST'].includes(req.method)){
         const game=JSON.parse(load(id).state);
         const partner=new URL(req.url,'http://localhost').searchParams.get('partner')||'';
+        diplomaticPartner(game,partner,catalog);
         if(req.method==='POST'){
           const body=await jsonBody(req),text=messageText(body.text);
-          let reply=diplomaticReply(game,partner,text,catalog);
-          if(body.model===true){
-            const messagesBefore=messages.list('solo',id,game.nation,partner);
-            reply=await envoyReply(game,partner,text,messagesBefore);
-            const latest=messages.list('solo',id,game.nation,partner);
-            if(JSON.parse(load(id).state).turn!==game.turn||latest.at(-1)?.id!==messagesBefore.at(-1)?.id)throw fail(409,'Пока делегация готовила ответ, кампания изменилась. Обновите переписку.');
-          }
+          let cfg=null;
+          if(body.provider!==undefined)cfg=providerConfig(body.provider);
+          const messagesBefore=messages.list('solo',id,game.nation,partner);
+          const reply=await envoyReply(game,partner,text,messagesBefore,cfg);
+          const latest=messages.list('solo',id,game.nation,partner);
+          if(JSON.parse(load(id).state).turn!==game.turn||latest.at(-1)?.id!==messagesBefore.at(-1)?.id)throw fail(409,'Пока делегация готовила ответ, кампания изменилась. Обновите переписку.');
           messages.append('solo',id,game.nation,partner,text,reply);
         }
         return send(200,messages.list('solo',id,game.nation,partner));
       }
       if (turns==='turns' && req.method === 'POST') {
-        const body = await jsonBody(req);
+        const body = await jsonBody(req,32768);
         const state = JSON.parse(load(id).state);
         if (state.turn !== body.expectedTurn) throw fail(409, 'Кампания уже обновлена. Загрузите последний ход.');
-        const interpreted = body.action === 'order' ? await interpretOrder(state, body, catalog) : null;
+        const interpreted = body.action === 'order' ? await interpretOrder(state, body, catalog) : body.action === 'skip' ? await interpretSkip(state, body, catalog) : null;
         const next = playTurn(state, interpreted ? {...body, ...interpreted} : body, catalog);
         const saved = db.prepare('UPDATE campaigns SET state=?, turn=?, updated=? WHERE id=? AND owner=? AND turn=?')
           .run(JSON.stringify(next), next.turn, Date.now(), id, owner, body.expectedTurn);
@@ -163,4 +175,5 @@ const server = http.createServer(async (req, res) => {
     send(internal ? 500 : err.status || 400, { error: internal ? 'Внутренняя ошибка сервера.' : err.message });
   }
 });
+roomSocketServer({server,rooms,accounts,origins});
 server.listen(port, process.env.API_HOST || (process.env.FREEHISTORIA_SERVER==='1'?'0.0.0.0':'127.0.0.1'), () => console.log('FreeHISTORIA API listening on port ' + server.address().port));

@@ -1,14 +1,16 @@
 import {missionByType} from './shared/envoys.js';
 import {actions,nationName} from './shared/game.js';
 import {intervals} from './shared/calendar.js';
-import {conversation,freeOrders,remoteGames} from './store.js';
+import {conversation} from './store.js';
 
 export const intervalOptions=Object.entries(intervals).map(([key,name])=>'<option value="'+key+'" '+(key==='year'?'selected':'')+'>'+name+'</option>').join('');
 
 export const planControls='<ol class="order-list" data-orders></ol><button type="button" class="secondary" data-add>Добавить в план</button>';
 export function bindPlan(form,key,getOrder){
   const list=form.querySelector('[data-orders]'),add=form.querySelector('[data-add]');
-  let orders=JSON.parse(sessionStorage.getItem(key)||'[]');
+  let orders=[];
+  try{orders=JSON.parse(sessionStorage.getItem(key)||'[]');}catch{}
+  orders=Array.isArray(orders)?orders.filter(o=>o&&typeof o==='object'&&!['order','skip'].includes(o.action)):[];
   function render(){
     list.replaceChildren();
     orders.forEach((o,i)=>{
@@ -24,38 +26,37 @@ export function bindPlan(form,key,getOrder){
     const error=form.querySelector('.error');
     let order;
     try{order=getOrder();}catch(e){error.textContent=e.message;return;}
-    if(order.action==='order'){error.textContent='ИИ-приказ отправляется отдельным ходом.';return;}
+    if(['order','skip'].includes(order.action)){error.textContent='ИИ-приказ и пропуск времени отправляются отдельным ходом.';return;}
     if(['unite','diplomacy'].includes(order.action)&&!order.target){error.textContent='Выберите державу.';return;}
     error.textContent='';orders.push({action:order.action,target:order.target,...(order.text?{text:order.text}:{})});render();
   };
   render();
   return {
     order(){
-      if(orders.length && form.querySelector('select[name=action],#action')?.value==='order')throw Error('Отправьте план обычных действий или очистите его для ИИ-приказа.');
+      if(orders.length && ['order','skip'].includes(form.querySelector('select[name=action],#action')?.value))throw Error('Отправьте план обычных действий или очистите его для ИИ-приказа или пропуска времени.');
       return orders.length?{action:'plan',orders}:getOrder();
     },
     clear(){sessionStorage.removeItem(key);}
   };
 }
 
-export function setupBoardTools(root,{game,catalog,partners,nations,onFind,room=false}){
+export function setupBoardTools(root,{game,catalog,partners,nations,onFind,room=false,chat=false,provider=null,aiPartners=null}){
   const form=root.querySelector('#diplomatic-form'),select=form.elements.partner,log=form.querySelector('.transcript');
   const error=form.querySelector('.error');
   const order=(a,b)=>nationName(a).localeCompare(nationName(b),'ru');
-  for(const n of [...partners].sort(order))select.add(new Option(nationName(n),n));
-  form.querySelector('button').disabled=!select.length;
+  const aiList=aiPartners||(chat?partners:[]),aiSet=new Set(aiList);
+  for(const n of [...new Set([...partners,...aiList])].sort(order))
+    select.add(new Option((aiSet.has(n)?'ИИ · ':'')+nationName(n),n));
+  const available=room||chat;
+  form.querySelector('button').disabled=!select.length||!available;
+  form.elements.message.disabled=!available;
   if(!select.length)error.textContent='Нет доступных собеседников.';
-  let model;
-  if(!room&&freeOrders&&remoteGames()){
-    const label=document.createElement('label');label.textContent='Ответы делегации';
-    model=document.createElement('select');model.add(new Option('По правилам игры','rules'));model.add(new Option('Модель Ollama на сервере','ollama'));
-    label.append(model);log.before(label);
-  }
+  else if(!available)error.textContent='Чат с державами доступен только с моделью. Настройте или разблокируйте ИИ-провайдера.';
   let request=0,loading=false;
   async function update(text){
-    if(!select.value)return;
+    if(!select.value||!available)return;
     const revision=++request,partner=select.value;
-    const entries=await conversation(game,partner,catalog,text,room,model?.value==='ollama');
+    const entries=await conversation(game,partner,text,room,aiSet.has(partner)?provider:null);
     if(revision!==request||!form.isConnected)return;
     const fragment=document.createDocumentFragment();
     for(const entry of entries){
@@ -68,7 +69,7 @@ export function setupBoardTools(root,{game,catalog,partners,nations,onFind,room=
     if(atEnd||text)log.scrollTop=log.scrollHeight;
   }
   function refresh(){
-    if(loading||!form.isConnected||form.closest('section').hidden)return;
+    if(!available||loading||!form.isConnected||form.closest('section').hidden)return;
     return update().catch(e=>{if(form.isConnected)error.textContent=e.message;});
   }
   select.onchange=()=>{log.replaceChildren();error.textContent='';refresh();};

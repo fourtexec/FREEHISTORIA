@@ -10,16 +10,19 @@ const shapes = {
   grid:'<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
   archive:'<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v12h14V8M10 12h4"/>',
   book:'<path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/>',
+  news:'<path d="M4 5h13v14H4zM7 8h7M7 12h7M7 16h4"/><path d="M17 9h3v8a2 2 0 0 1-2 2H7"/>',
   sliders:'<path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   server:'<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/>',
   arrow:'<path d="M4 12h15m-6-6 6 6-6 6"/>', diag:'<path d="M6 18 18 6M6 6h12v12"/>',
   chevron:'<path d="m9 5 7 7-7 7"/>', close:'<path d="m5 5 14 14M19 5 5 19"/>',
   calendar:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M7 3v4m10-4v4"/>',
   flag:'<path d="M5 21V4c5-4 9 4 15 0v10c-6 4-10-4-15 0"/>',
+  trash:'<path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13M10 11v5m4-5v5"/>',
   layers:'<path d="m12 2 10 6-10 6L2 8Zm-9 11 9 5 9-5M3 17l9 5 9-5"/>',
   clock:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
   source:'<path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18"/>',
   plus:'<path d="M12 4v16M4 12h16"/>', menu:'<path d="M3 5h18M3 12h18M3 19h18"/>',
-  pin:'<path d="M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/>'
+  pin:'<path d="M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/>',
+  wand:'<path d="m15 4 5 5M4 20 17 7l-3-3L1 17l3 3Z"/><path d="m14 8 2 2M19 2v3m-1.5-1.5h3"/>'
 };
 export const icon = (id,size=18) => '<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+shapes[id]+'</svg>';

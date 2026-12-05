@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,statSync} from 'node:fs';
+import {mkdtempSync,rmSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
@@ -9,7 +9,7 @@ import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 
-test('account sessions, single-use captcha, settings, public filters and host-only AI budget',async t=>{
+test('account sessions, captcha, vault, personal AI and rooms without server key copies',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'fh-accounts-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const billed=[];
@@ -19,7 +19,7 @@ test('account sessions, single-use captcha, settings, public filters and host-on
   });
   model.listen(0,'127.0.0.1');await once(model,'listening');t.after(()=>model.close());
   const url='http://127.0.0.1:'+model.address().port+'/chat';
-  const child=spawn('./start.sh',['--api-only'],{env:{...process.env,API_PORT:'0',API_HOST:'127.0.0.1',DATA_DIR:dir,PROVIDER_ENDPOINTS:url,TURNSTILE_SITE_KEY:'',TURNSTILE_SECRET_KEY:''},stdio:['ignore','pipe','pipe']});
+  const child=spawn('./start.sh',['--api-only'],{env:{...process.env,API_PORT:'0',API_HOST:'127.0.0.1',DATA_DIR:dir,TURNSTILE_SITE_KEY:'',TURNSTILE_SECRET_KEY:''},stdio:['ignore','pipe','pipe']});
   t.after(async()=>{if(child.exitCode===null){const stopped=once(child,'exit');child.kill();await stopped;}});
   const port=await new Promise((resolve,reject)=>{child.once('exit',()=>reject(Error('API did not start')));child.stdout.on('data',b=>{const m=/port (\d+)/.exec(b);if(m)resolve(m[1]);});});
   const db=new DatabaseSync(join(dir,'campaigns.sqlite'));t.after(()=>db.close());
@@ -27,7 +27,6 @@ test('account sessions, single-use captcha, settings, public filters and host-on
     const r=await fetch('http://127.0.0.1:'+port+'/v1/'+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined});
     return {status:r.status,data:await r.json()};
   }
-  // Set the expected answer in the isolated test database. The production verifier still consumes it.
   async function challenge(){
     const {data:c}=await call('auth/challenge');
     assert.match(c.image,/^data:image\/png;base64,/);assert.equal(c.answer,undefined);
@@ -56,28 +55,41 @@ test('account sessions, single-use captcha, settings, public filters and host-on
   assert.equal((await call('presets',undefined,guest)).data[0].starred,true);
   assert.equal((await call('presets',undefined,host)).data[0].starred,false);
   const solo=(await call('campaigns',{year:2026,nation:'Germany'},host)).data;
+  const provider={type:'chat',model:'example',key:'host-test-key',url};
   const chat='campaigns/'+solo.id+'/chat?partner=Russia';
-  assert.equal((await call(chat,{text:'Обсудим союз'},host)).data.length,2);
+  assert.equal((await call(chat,{text:'Обсудим союз'},host)).status,422);
+  assert.equal((await call(chat,{text:'Обсудим союз',provider:{...provider,key:'chat-test-key'}},host)).data.length,2);
+  billed.length=0;
   assert.equal((await call(chat,undefined,guest)).status,404);
   assert.equal((await call(chat,undefined,host)).data[0].text,'Обсудим союз');
   const step=(await call('campaigns/'+solo.id+'/turns',{action:'plan',orders:[{action:'academy'},{action:'reform'}],expectedTurn:0,interval:'day'},host)).data;
   assert.equal(step.date,'2026-01-02');assert.equal(step.stability,70);
-  const provider={type:'chat',model:'example',key:'host-test-key',url};
-  const filter={minYear:2025,maxYear:2026,seats:1,billing:'host'};
+  const filter={minYear:2025,maxYear:2026,seats:1,billing:'free'};
   const {data:profile}=await call('me',{theme:'light',storage:'local',match:filter,provider},host);
-  assert.equal(profile.provider.model,'example');assert.ok(!JSON.stringify(profile).includes(provider.key));
-  assert.ok(!db.prepare('SELECT provider FROM accounts WHERE login=?').get('host').provider.includes(provider.key));
-  assert.equal(statSync(join(dir,'provider.key')).mode&0o777,0o600);
+  assert.equal('providerShared' in profile,false);
+  assert.ok(!JSON.stringify(profile).includes(provider.key));
+  const envelope={v:1,kdf:{salt:'AAAAAAAAAAAAAAAAAAAAAA==',iterations:310000},wrap:{iv:'AAAAAAAAAAAAAAAA',data:'AAAA'},payload:{iv:'AAAAAAAAAAAAAAAA',data:'AAAA'}};
+  assert.deepEqual((await call('me/vault',{envelope},host)).data.envelope,envelope);
+  assert.deepEqual((await call('me/vault',undefined,host)).data.envelope,envelope);
+  assert.deepEqual(JSON.parse(db.prepare('SELECT envelope FROM vaults WHERE account=?').get(profile.id).envelope),envelope);
+  assert.equal((await call('me/vault',{envelope:{...envelope,kdf:{...envelope.kdf,iterations:5}}},host)).status,400);
+  assert.equal((await call('me/vault',{envelope:{...envelope,payload:{iv:'AA',data:'A A'}}},host)).status,400);
+  assert.equal((await call('me/vault',undefined,'a'.repeat(64))).status,401);
+  assert.equal((await call('me/vault',{envelope:null},host)).data.envelope,null);
+  const accountColumns=db.prepare('PRAGMA table_info(accounts)').all().map(column=>column.name);
+  assert.equal(accountColumns.includes('provider'),false);
+  assert.equal(accountColumns.includes('provider_version'),false);
+  assert.equal(existsSync(join(dir,'provider.key')),false);
   const secondLogin=(await auth('login','host')).data;
   assert.deepEqual(secondLogin.profile.settings,{theme:'light',storage:'local',match:filter});
   assert.equal((await call('auth/logout',{},secondLogin.token)).status,200);
   assert.equal((await call('me',undefined,secondLogin.token)).status,401);
-  await call('me',{provider:{...provider,key:'guest-test-key'}},guest);
-  const opts={year:2026,nation:'Germany',name:'Host',capacity:2,billing:'host',aiLimit:1};
+  const opts={year:2026,nation:'Germany',name:'Host',capacity:2};
+  assert.equal((await call('rooms',{...opts,billing:'host',aiLimit:0},host)).status,400);
   assert.equal((await call('rooms',{...opts,visibility:'public'},'a'.repeat(64))).status,401);
   await call('rooms',{...opts,visibility:'private'},host);
   const room=(await call('rooms',{...opts,visibility:'public'},host)).data;
-  const found=await call('rooms/discover?maxYear=2026&billing=host',undefined,guest);
+  const found=await call('rooms/discover?maxYear=2026&billing=free',undefined,guest);
   assert.deepEqual(found.data.map(r=>r.id),[room.id]);
   assert.equal((await call('rooms/discover?minYear=2027',undefined,guest)).data.length,0);
   assert.equal((await call('rooms/discover?seats=2',undefined,guest)).data.length,0);
@@ -91,6 +103,17 @@ test('account sessions, single-use captcha, settings, public filters and host-on
   assert.equal((await call(privateChat+'Germany',undefined,outsider)).status,404);
   assert.equal((await call('rooms/'+room.id,undefined,host)).data.revision,joined.revision);
   assert.equal(billed.length,0);
+  const aiChat=privateChat+'France';
+  assert.equal((await call(aiChat,{text:'Обсудим нейтралитет?'},host)).status,422);
+  billed.length=0;
+  const aiAnswer=await call(aiChat,{text:'Обсудим нейтралитет?',provider:{...provider,key:'room-chat-key'}},host);
+  assert.equal(aiAnswer.status,200);
+  assert.equal(aiAnswer.data.length,2);
+  assert.equal(aiAnswer.data[0].text,'Обсудим нейтралитет?');
+  assert.equal(aiAnswer.data[1].sender,'France');
+  assert.equal(aiAnswer.data[1].text,'{"action":"trade"}');
+  assert.deepEqual(billed,['Bearer room-chat-key']);
+  billed.length=0;
   assert.equal((await call('rooms/join',{invite:room.invite,name:'Third',nation:'Russia'},outsider)).status,409);
   const trio=(await call('rooms',{year:2026,name:'Host',nation:'Germany',capacity:3,objective:'prosperity',difficulty:'hard',interval:'month'},host)).data;
   const joinTrio=(name,nation,token)=>call('rooms/join',{invite:trio.invite,name,nation},token);
@@ -108,12 +131,288 @@ test('account sessions, single-use captcha, settings, public filters and host-on
   assert.equal((await call(path+'/turns',{revision:start.revision,action:'plan',orders:[{action:'order',text:'ИИ'}]},host)).status,400);
   const first=(await call(path+'/turns',{revision:start.revision,action:'trade'},host)).data;
   const order={revision:first.revision,action:'order',text:'Открыть ярмарку',provider:{...provider,key:'ignored'}};
-  const moves=await Promise.all([call(path+'/turns',order,guest),call(path+'/turns',order,guest)]);
-  assert.deepEqual(moves.map(r=>r.status).sort(),[200,409]);assert.deepEqual(billed,['Bearer host-test-key']);
-  const after=moves.find(r=>r.status===200).data;
-  assert.equal(after.aiUsed,1);
-  assert.equal((await call(path+'/turns',{...order,revision:after.revision},host)).status,409);
-  assert.deepEqual(billed,['Bearer host-test-key']);
+  assert.equal((await call(path+'/turns',order,guest)).status,400);
+  assert.equal(billed.length,0);
+  const after=(await call(path+'/turns',{revision:first.revision,action:'trade'},guest)).data;
   assert.equal((await call(path+'/turns',{action:'trade',revision:after.revision},host)).status,200);
   assert.ok(!JSON.stringify(after).includes('test-key'));
+  const personal={game:step,order:{action:'order',text:'Открыть ярмарку',expectedTurn:step.turn},provider:{...provider,key:'vault-test-key'}};
+  assert.equal((await call('me/order',personal,host)).data.action,'trade');
+  assert.deepEqual(billed.at(-1),'Bearer vault-test-key');
+  const manyOrders=Array.from({length:60},(_,i)=>'Приказ '+i+' '+ 'x'.repeat(180));
+  const manyPersonal=await call('me/order',{game:step,orders:manyOrders,provider:{...provider,key:'vault-test-key'}},host);
+  assert.equal(manyPersonal.status,200);
+  assert.equal(manyPersonal.data.action,'plan');
+  assert.deepEqual(billed.at(-1),'Bearer vault-test-key');
+  assert.equal((await call('me/order',{...personal,provider:{...provider,url:'ftp://example.invalid/chat'}},host)).status,400);
+  assert.equal((await call('me/order',{...personal,provider:{...provider,url:'http://example.invalid/chat'}},host)).status,502);
+  assert.equal((await call('me/order',{...personal,provider:{...provider,url:'https://example.invalid/chat'}},host)).status,502);
+
+  billed.length=0;
+  const hostRoom=(await call('rooms',{year:2026,name:'Host',nation:'Germany',capacity:2,billing:'host',aiLimit:6,provider:{type:'chat',model:'example',key:'host-room-key',url}},host)).data;
+  assert.equal(hostRoom.billing,'host');
+  assert.equal(hostRoom.aiLimit,6);
+  assert.equal(hostRoom.hostOnline,false);
+  assert.equal('sponsorReady' in hostRoom,false);
+  assert.equal(JSON.stringify(hostRoom).includes('host-room-key'),false);
+  assert.equal(db.prepare('SELECT state FROM rooms WHERE id=?').get(hostRoom.id).state.includes('host-room-key'),false);
+  assert.deepEqual(db.prepare('PRAGMA table_info(room_ai)').all().map(column=>column.name),['room','revision','created','completed']);
+  assert.deepEqual(db.prepare('PRAGMA table_info(room_orders)').all().map(column=>column.name),['id','room','round','seat','text','created','batch']);
+  assert.equal((await call('rooms/'+hostRoom.id+'/sponsor',{revision:hostRoom.revision,provider:{type:'chat',model:'example',key:'host-room-key',url}},host)).status,404);
+  const hostPath='rooms/'+hostRoom.id;
+  const hostGuest=(await call('rooms/join',{invite:hostRoom.invite,name:'Guest',nation:'Russia'},guest)).data;
+  const hostStarted=(await call(hostPath+'/start',{revision:hostGuest.revision},host)).data;
+  assert.equal((await call(hostPath+'/turns',{revision:hostStarted.revision,action:'trade'},host)).status,400);
+
+  // Игроки пишут сколько хотят: приказы только копятся и не выполняются.
+  const guestFirst=await call(hostPath+'/turns',{revision:hostStarted.revision,action:'order',text:'Гость заранее'},guest);
+  assert.equal(guestFirst.status,200);
+  assert.equal(guestFirst.data.queued,true);
+  assert.equal(guestFirst.data.aiSent,true);
+  assert.equal(guestFirst.data.aiMine,1);
+  assert.equal(guestFirst.data.aiQueued,1);
+  const guestSecond=await call(hostPath+'/turns',{revision:hostStarted.revision,action:'order',text:'Гость второй заранее'},guest);
+  assert.equal(guestSecond.status,200);
+  assert.equal(guestSecond.data.aiMine,2);
+  assert.equal(guestSecond.data.aiQueued,2);
+  const hostFirst=await call(hostPath+'/turns',{revision:hostStarted.revision,action:'order',text:'Хозяин первый'},host);
+  assert.equal(hostFirst.status,200);
+  assert.equal(hostFirst.data.aiMine,1);
+  assert.equal(hostFirst.data.aiQueued,3);
+  const hostSecond=await call(hostPath+'/turns',{revision:hostStarted.revision,action:'order',text:'Хозяин второй'},host);
+  assert.equal(hostSecond.status,200);
+  assert.equal(hostSecond.data.aiMine,2);
+  assert.equal(hostSecond.data.aiQueued,4);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,4);
+  assert.equal(JSON.stringify(hostFirst.data).includes('host-room-key'),false);
+
+  const hostSocket=new WebSocket('ws://127.0.0.1:'+port+'/v1/ws');
+  t.after(()=>{try{hostSocket.close();}catch{/* уже закрыт */}});
+  const inbox=[],waiters=[];
+  hostSocket.addEventListener('message',event=>{
+    let message;
+    try{message=JSON.parse(event.data);}catch{return;}
+    inbox.push(message);
+    for(const waiter of [...waiters])if(waiter.test(message)){
+      waiters.splice(waiters.indexOf(waiter),1);
+      waiter.resolve(message);
+    }
+  });
+  function waitMessage(test,timeout=5000){
+    const found=inbox.find(test);
+    if(found)return Promise.resolve(found);
+    return new Promise((resolve,reject)=>{
+      const waiter={test,resolve};
+      const timer=setTimeout(()=>{
+        waiters.splice(waiters.indexOf(waiter),1);
+        reject(Error('WebSocket-сообщение не получено.'));
+      },timeout);
+      waiter.resolve=message=>{clearTimeout(timer);resolve(message);};
+      waiters.push(waiter);
+    });
+  }
+  await new Promise((resolve,reject)=>{
+    hostSocket.addEventListener('open',()=>{
+      hostSocket.send(JSON.stringify({type:'subscribe',room:hostRoom.id,token:host,ready:false}));
+      resolve();
+    },{once:true});
+    hostSocket.addEventListener('error',()=>reject(Error('WebSocket хозяина не подключился.')),{once:true});
+  });
+  await waitMessage(message=>message.type==='state'&&message.state.hostOnline===false);
+  await new Promise(resolve=>setTimeout(resolve,60));
+  assert.equal(inbox.some(message=>message.type==='ai'),false);
+  const offlineSkip=await call(hostPath+'/skip',{revision:hostStarted.revision},host);
+  assert.equal(offlineSkip.status,409);
+  assert.match(offlineSkip.data.error,/разблокированным ключом/);
+
+  inbox.length=0;
+  hostSocket.send(JSON.stringify({type:'subscribe',room:hostRoom.id,token:host,ready:true}));
+  await waitMessage(message=>message.type==='state'&&message.state.hostOnline===true);
+  await new Promise(resolve=>setTimeout(resolve,60));
+  assert.equal(inbox.some(message=>message.type==='ai'),false);
+
+  const firstHostRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===0);
+  const startedSkip=await call(hostPath+'/skip',{revision:hostStarted.revision},host);
+  assert.equal(startedSkip.status,200);
+  assert.equal(startedSkip.data.skipping,true);
+  assert.equal(startedSkip.data.active,0);
+  assert.equal(startedSkip.data.aiUsed,0);
+  const firstHostMessage=await firstHostRequest;
+  assert.deepEqual(firstHostMessage.request.orders,['Хозяин первый','Хозяин второй']);
+  assert.equal(firstHostMessage.request.round,0);
+  assert.equal(firstHostMessage.request.game.nation,'Germany');
+  assert.equal(JSON.stringify(firstHostMessage.request).includes('host-room-key'),false);
+
+  const firstGuestRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===1);
+  const firstHostAnswer=await call(hostPath+'/ai',{revision:firstHostMessage.request.revision,request:firstHostMessage.request.id,action:{action:'plan',orders:[{action:'trade',text:'Хозяин: торговля'},{action:'wait',text:'Хозяин: переждать'}],narrative:'Хозяин выполнил оба приказа.',news:['Хозяин выполнил оба приказа.']}},host);
+  assert.equal(firstHostAnswer.status,200);
+  let hostState=(await call(hostPath,undefined,host)).data;
+  assert.equal(hostState.aiUsed,1);
+  assert.equal(hostState.aiSent,false);
+  assert.equal(hostState.aiQueued,2);
+  assert.equal(hostState.skipping,true);
+  assert.equal(hostState.active,1);
+  assert.equal(hostState.round,0);
+  assert.ok(hostState.news.some(item=>item.text==='Хозяин выполнил оба приказа.'));
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,2);
+
+  const firstGuestMessage=await firstGuestRequest;
+  assert.deepEqual(firstGuestMessage.request.orders,['Гость заранее','Гость второй заранее']);
+  assert.equal(firstGuestMessage.request.game.nation,'Russia');
+  assert.equal((await call(hostPath+'/ai',{revision:firstGuestMessage.request.revision,request:firstGuestMessage.request.id,action:{action:'plan',orders:[{action:'trade',text:'Гость: торговля'},{action:'wait',text:'Гость: переждать'}],narrative:'Гость выполнил оба приказа.',news:['Гость выполнил оба приказа.']}},host)).status,200);
+  hostState=(await call(hostPath,undefined,host)).data;
+  assert.equal(hostState.aiUsed,2);
+  assert.equal(hostState.aiQueued,0);
+  assert.equal(hostState.skipping,false);
+  assert.equal(hostState.active,0);
+  assert.equal(hostState.round,1);
+  assert.ok(hostState.news.some(item=>item.text==='Гость выполнил оба приказа.'));
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(hostRoom.id).n,2);
+
+  // Ошибка ИИ отменяет запуск, но не удаляет приказы: хозяин может повторить.
+  assert.equal((await call(hostPath+'/turns',{revision:hostState.revision,action:'order',text:'Гость ошибка'},guest)).status,200);
+  assert.equal((await call(hostPath+'/turns',{revision:hostState.revision,action:'order',text:'Хозяин ошибка'},host)).status,200);
+  const errorSkip=await call(hostPath+'/skip',{revision:hostState.revision},host);
+  assert.equal(errorSkip.status,200);
+  assert.equal(errorSkip.data.skipping,true);
+  const errorRequest=await waitMessage(message=>message.type==='ai'&&message.request.seat===0&&message.request.orders.includes('Хозяин ошибка'));
+  const errorAnswer=await call(hostPath+'/ai',{revision:errorRequest.request.revision,request:errorRequest.request.id,error:'Хозяин не разблокировал ключ.'},host);
+  assert.equal(errorAnswer.status,409);
+  assert.match(errorAnswer.data.error,/не разблокировал ключ/);
+  hostState=(await call(hostPath,undefined,host)).data;
+  assert.equal(hostState.skipping,false);
+  assert.equal(hostState.active,0);
+  assert.equal(hostState.round,1);
+  assert.equal(hostState.aiUsed,2);
+  assert.equal(hostState.aiQueued,2);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,2);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=? AND batch IS NOT NULL').get(hostRoom.id).n,0);
+
+  inbox.length=0;
+  const retrySkip=await call(hostPath+'/skip',{revision:hostState.revision},host);
+  assert.equal(retrySkip.status,200);
+  assert.equal(retrySkip.data.skipping,true);
+  const retryHostRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===0&&message.request.orders.includes('Хозяин ошибка'));
+  const retryHostMessage=await retryHostRequest;
+  const retryGuestRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===1&&message.request.orders.includes('Гость ошибка'));
+  assert.equal((await call(hostPath+'/ai',{revision:retryHostMessage.request.revision,request:retryHostMessage.request.id,action:{action:'trade',narrative:'Хозяин повторил.'}},host)).status,200);
+  const retryGuestMessage=await retryGuestRequest;
+  assert.equal((await call(hostPath+'/ai',{revision:retryGuestMessage.request.revision,request:retryGuestMessage.request.id,action:{action:'trade',narrative:'Гость повторил.'}},host)).status,200);
+  hostState=(await call(hostPath,undefined,host)).data;
+  assert.equal(hostState.aiUsed,4);
+  assert.equal(hostState.skipping,false);
+  assert.equal(hostState.aiQueued,0);
+  assert.equal(hostState.active,0);
+  assert.equal(hostState.round,2);
+
+  // Хозяин уходит; приказы ждут. После возвращения всё равно нужно нажать «Пропустить время».
+  inbox.length=0;
+  hostSocket.send(JSON.stringify({type:'subscribe',room:hostRoom.id,token:host,ready:false}));
+  await waitMessage(message=>message.type==='state'&&message.state.hostOnline===false);
+  assert.equal((await call(hostPath+'/turns',{revision:hostState.revision,action:'order',text:'Гость офлайн'},guest)).status,200);
+  assert.equal((await call(hostPath+'/turns',{revision:hostState.revision,action:'order',text:'Хозяин офлайн'},host)).status,200);
+  await new Promise(resolve=>setTimeout(resolve,60));
+  assert.equal(inbox.some(message=>message.type==='ai'),false);
+
+  inbox.length=0;
+  hostSocket.send(JSON.stringify({type:'subscribe',room:hostRoom.id,token:host,ready:true}));
+  await waitMessage(message=>message.type==='state'&&message.state.hostOnline===true);
+  await new Promise(resolve=>setTimeout(resolve,60));
+  assert.equal(inbox.some(message=>message.type==='ai'),false);
+  const offlineRun=await call(hostPath+'/skip',{revision:hostState.revision},host);
+  assert.equal(offlineRun.status,200);
+  assert.equal(offlineRun.data.skipping,true);
+  const offlineHostRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===0&&message.request.orders.includes('Хозяин офлайн'));
+  const offlineGuestRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===1&&message.request.orders.includes('Гость офлайн'));
+  const offlineHostMessage=await offlineHostRequest;
+  assert.equal((await call(hostPath+'/ai',{revision:offlineHostMessage.request.revision,request:offlineHostMessage.request.id,action:{action:'trade',narrative:'Хозяин вернулся.',news:['Приказ выполнен после возвращения хозяина.']}},host)).status,200);
+  const offlineGuestMessage=await offlineGuestRequest;
+  assert.equal((await call(hostPath+'/ai',{revision:offlineGuestMessage.request.revision,request:offlineGuestMessage.request.id,action:{action:'trade',narrative:'Гость дождался.'}},host)).status,200);
+  hostState=(await call(hostPath,undefined,host)).data;
+  assert.equal(hostState.aiUsed,6);
+  assert.equal(hostState.skipping,false);
+  assert.equal(hostState.aiQueued,0);
+  assert.equal(hostState.active,0);
+  assert.equal(hostState.round,3);
+  assert.ok(hostState.news.some(item=>item.text==='Приказ выполнен после возвращения хозяина.'));
+  assert.ok(hostState.news.some(item=>item.text==='Гость дождался.'));
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(hostRoom.id).n,6);
+
+  const overLimit=await call(hostPath+'/turns',{revision:hostState.revision,action:'order',text:'Ещё приказ'},guest);
+  assert.equal(overLimit.status,409);
+  assert.match(overLimit.data.error,/Лимит ИИ хозяина/);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,0);
+
+  // Потерянный запрос повторяется, когда хозяин переподключается к комнате.
+  const reconnectRoom=(await call('rooms',{year:2026,name:'Reconnect',nation:'Germany',capacity:2,billing:'host',aiLimit:4},host)).data;
+  const reconnectGuest=(await call('rooms/join',{invite:reconnectRoom.invite,name:'Guest',nation:'Russia'},guest)).data;
+  const reconnectPath='rooms/'+reconnectRoom.id;
+  const reconnectStarted=(await call(reconnectPath+'/start',{revision:reconnectGuest.revision},host)).data;
+  assert.equal((await call(reconnectPath+'/turns',{revision:reconnectStarted.revision,action:'order',text:'Приказ до переподключения'},guest)).status,200);
+  assert.equal((await call(reconnectPath+'/turns',{revision:reconnectStarted.revision,action:'order',text:'Приказ хозяина до переподключения'},host)).status,200);
+  hostSocket.send(JSON.stringify({type:'subscribe',room:reconnectRoom.id,token:host,ready:true}));
+  await waitMessage(message=>message.type==='state'&&message.state.id===reconnectRoom.id&&message.state.hostOnline===true);
+  inbox.length=0;
+  assert.equal((await call(reconnectPath+'/skip',{revision:reconnectStarted.revision},host)).status,200);
+  const lostRequest=await waitMessage(message=>message.type==='ai'&&message.request.seat===0);
+  inbox.length=0;
+  hostSocket.send(JSON.stringify({type:'subscribe',room:reconnectRoom.id,token:host,ready:false}));
+  await waitMessage(message=>message.type==='state'&&message.state.id===reconnectRoom.id&&message.state.hostOnline===false);
+  hostSocket.send(JSON.stringify({type:'subscribe',room:reconnectRoom.id,token:host,ready:true}));
+  await waitMessage(message=>message.type==='state'&&message.state.id===reconnectRoom.id&&message.state.hostOnline===true);
+  const repeatedRequest=await waitMessage(message=>message.type==='ai'&&message.request.seat===0);
+  assert.equal(repeatedRequest.request.id,lostRequest.request.id);
+  assert.equal(repeatedRequest.request.revision,lostRequest.request.revision);
+
+  // В host-комнате пакет приказов может вернуть аннексию, а отдельный приказ — пропуск времени.
+  const aiRoom=(await call('rooms',{year:2026,name:'AI Host',nation:'Germany',capacity:2,billing:'host',aiLimit:2},host)).data;
+  const aiPath='rooms/'+aiRoom.id;
+  const aiGuest=(await call('rooms/join',{invite:aiRoom.invite,name:'AI Guest',nation:'Russia'},guest)).data;
+  const aiStarted=(await call(aiPath+'/start',{revision:aiGuest.revision},host)).data;
+  inbox.length=0;
+  hostSocket.send(JSON.stringify({type:'subscribe',room:aiRoom.id,token:host,ready:true}));
+  await waitMessage(message=>message.type==='state'&&message.state.id===aiRoom.id&&message.state.hostOnline===true);
+  const annexQueued=await call(aiPath+'/turns',{revision:aiStarted.revision,action:'annex',target:'France'},host);
+  assert.equal(annexQueued.status,200);
+  assert.equal(annexQueued.data.queued,true);
+  const skipQueued=await call(aiPath+'/turns',{revision:aiStarted.revision,action:'skip',interval:'year'},guest);
+  assert.equal(skipQueued.status,200);
+  assert.equal(skipQueued.data.queued,true);
+  assert.equal(inbox.some(message=>message.type==='ai'),false);
+  const aiRun=await call(aiPath+'/skip',{revision:aiStarted.revision},host);
+  assert.equal(aiRun.status,200);
+  assert.equal(aiRun.data.skipping,true);
+  const annexRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===0&&message.request.orders.some(text=>text.includes('Аннексировать')));
+  const annexMessage=await annexRequest;
+  const annexGuestRequest=waitMessage(message=>message.type==='ai'&&message.request.seat===1);
+  assert.equal((await call(aiPath+'/ai',{revision:annexMessage.request.revision,request:annexMessage.request.id,action:{action:'annex',target:'France',narrative:'Франция присоединена.',news:['Франция вошла в состав державы.']}},host)).status,200);
+  let aiState=(await call(aiPath,undefined,host)).data;
+  assert.equal(aiState.aiUsed,1);
+  assert.ok(aiState.players[0].members.includes('France'));
+  assert.equal(aiState.active,1);
+  assert.ok(aiState.news.some(item=>item.text==='Франция вошла в состав державы.'));
+  const skipMessage=await annexGuestRequest;
+  assert.match(skipMessage.request.orders[0],/Пропустить время/);
+  assert.equal((await call(aiPath+'/ai',{revision:skipMessage.request.revision,request:skipMessage.request.id,action:{action:'plan',orders:[{action:'wait'}],news:['Год прошёл спокойно.']}},host)).status,200);
+  aiState=(await call(aiPath,undefined,host)).data;
+  assert.equal(aiState.aiUsed,2);
+  assert.equal(aiState.active,0);
+  assert.equal(aiState.round,1);
+  assert.equal(aiState.skipping,false);
+  assert.equal(aiState.history.at(-1).action,'wait');
+  assert.ok(aiState.news.some(item=>item.text==='Год прошёл спокойно.'));
+  hostSocket.close();
+  await new Promise(resolve=>hostSocket.addEventListener('close',resolve,{once:true}));
+  for(let i=0;i<40;i++){
+    if((await call(hostPath,undefined,host)).data.hostOnline===false)break;
+    await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  const offlineState=(await call(hostPath,undefined,host)).data;
+  assert.equal(offlineState.hostOnline,false);
+  assert.equal(offlineState.aiUsed,6);
+  assert.equal(offlineState.aiSent,false);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=0').get(hostRoom.id).n,0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,0);
 });

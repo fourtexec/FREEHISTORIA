@@ -33,7 +33,12 @@ test('embassies, prerequisites and territorial changes', () => {
 test('API isolates owners, persists games and commits one concurrent turn', async t => {
   const folder=mkdtempSync(join(tmpdir(),'freehistoria-test-'));
   t.after(()=>rmSync(folder,{recursive:true,force:true}));
-  const model=createServer((req,res)=>res.end(JSON.stringify({message:{content:JSON.stringify({action:'trade',narrative:'Открыта ярмарка.'})}})));
+  const model=createServer(async (req,res)=>{
+    let raw='';for await(const chunk of req)raw+=chunk;
+    const request=JSON.parse(raw),system=request.messages?.[0]?.content||'';
+    const content=system.includes('пропускает время')?{news:['За пропущенный год открылась ярмарка.'],actions:[{action:'trade'}]}:{action:'trade',narrative:'Открыта ярмарка.',news:['В стране открылась ярмарка.']};
+    res.end(JSON.stringify({message:{content:JSON.stringify(content)}}));
+  });
   model.listen(0,'127.0.0.1');
   await once(model,'listening');
   t.after(()=>model.close());
@@ -54,6 +59,7 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   const call=(path,body,key=token)=>fetch(base+'/v1/'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   const preflight=await fetch(base+'/v1/campaigns',{method:'OPTIONS',headers:{Origin:'https://example.github.io'}});
   assert.equal(preflight.headers.get('access-control-allow-origin'),'https://example.github.io');
+  assert.match(preflight.headers.get('access-control-allow-methods'),/DELETE/);
   assert.equal((await fetch(base+'/v1/health',{headers:{Origin:'https://other.test'}})).status,403);
   assert.equal((await fetch(base+'/v1/campaigns')).status,401);
   assert.equal((await call('campaigns',{year:0,nation:'Рим'})).status,400);
@@ -72,7 +78,8 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   const attempts=await Promise.all([call(path+'/turns',order),call(path+'/turns',order)]);
   assert.deepEqual(attempts.map(r=>r.status).sort(),[200,409]);
   const ai=await call(path+'/turns',{expectedTurn:1,action:'order',text:'Открыть ярмарку'});
-  assert.equal(ai.status,200);assert.match((await ai.json()).history[1].text,/Открыта ярмарка/);
+  assert.equal(ai.status,200);const aiGame=await ai.json();assert.match(aiGame.history[1].text,/Открыта ярмарка/);
+  assert.ok(aiGame.news.some(item=>item.kind==='action'&&item.text.includes('ярмарка')));
   // Two independent identities share the map, while only the active seat can move.
   const db=new DatabaseSync(join(folder,'campaigns.sqlite'));
   async function roomAccount(name){
@@ -83,9 +90,11 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   }
   const hostSession=await roomAccount('Historian'),otherSession=await roomAccount('Traveler');db.close();
   const roomCall=(path,body,key)=>call(path,body,key===otherKey?otherSession:hostSession);
+  const roomDelete=(path,key)=>fetch(base+'/v1/'+path,{method:'DELETE',headers:{Authorization:'Bearer '+key}});
   const roomBody={id:randomUUID(),name:'Айше',year:1453,nation:'Ottoman Empire'};
   const room=await (await roomCall('rooms',roomBody)).json();
   assert.equal(room.players.length,1);assert.equal(room.mapSource,'cliopatria');
+  assert.equal((await (await call('rooms',undefined,hostSession)).json()).find(r=>r.id===room.id).seat,0);
   assert.equal((await (await roomCall('rooms',roomBody)).json()).id,room.id);
   const roomPath='rooms/'+room.id;
   assert.equal((await roomCall(roomPath,undefined,otherKey)).status,404);
@@ -93,6 +102,7 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   assert.equal((await roomCall('rooms/join',{...roomBody,invite:room.invite},otherKey)).status,409);
   const guest=await (await roomCall('rooms/join',{name:'Леон',invite:room.invite,nation:'Kingdom of Portugal'},otherKey)).json();
   assert.equal(guest.seat,1);assert.equal(guest.revision,1);
+  assert.equal((await (await call('rooms',undefined,otherSession)).json()).find(r=>r.id===room.id).seat,1);
   assert.equal((await roomCall(roomPath+'/start',{revision:1},otherKey)).status,403);
   const started=await (await roomCall(roomPath+'/start',{revision:1})).json();
   assert.equal(started.phase,'playing');
@@ -103,11 +113,14 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   const mid=await (await roomCall(roomPath,undefined,otherKey)).json();
   assert.equal(mid.active,1);assert.equal(mid.year,1453);
   assert.equal((await roomCall(roomPath+'/turns',{revision:3,action:'unite',target:'Ottoman Empire'},otherKey)).status,400);
+  assert.equal((await roomCall(roomPath+'/turns',{revision:3,action:'annex',target:'Kingdom of Portugal'},otherKey)).status,400);
   assert.equal((await roomCall(roomPath+'/turns',{revision:3,action:'reform'},otherKey)).status,200);
   const hist=await (await roomCall('history?year=1453&nation=Ottoman%20Empire&facts=1')).json();
   assert.ok(hist.records.some(r=>r.from<=1453 && r.to>=1453));
   assert.ok(hist.facts.some(r=>r.name==='Мехмед II'));
-  assert.equal((await roomCall('provider',{url:'https://example.invalid/private',headers:{},body:{}})).status,403);
+  assert.equal((await roomCall('provider',{url:'ftp://example.invalid/private',headers:{},body:{}})).status,403);
+  assert.equal((await roomCall('provider',{url:'http://example.invalid/private',headers:{},body:{}})).status,502);
+  assert.equal((await roomCall('provider',{url:'https://example.invalid/private',headers:{},body:{}})).status,502);
   for (const year of [2025,2026]) {
     const nation='Germany', guestNation='Russia';
     const history=await (await roomCall('history?year='+year+'&nation='+nation+'&facts=1')).json();
@@ -130,12 +143,46 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
     assert.equal(next.year,year);assert.equal(next.date,year+'-01-08');
     assert.equal(next.mapYear,year);
   }
+  const annexInput={id:randomUUID(),year:2026,nation:'France'};
+  const annexGame=await (await call('campaigns',annexInput)).json();
+  const annexed=await call('campaigns/'+annexGame.id+'/turns',{expectedTurn:0,action:'annex',target:'Germany',region:'Бавария'});
+  assert.equal(annexed.status,200);
+  const annexedGame=await annexed.json();
+  assert.deepEqual(annexedGame.annexedRegions,[{from:'Germany',region:'Бавария',turn:1}]);
+  assert.equal(annexedGame.members.length,0);
+  assert.equal(annexedGame.history.at(-1).region,'Бавария');
   await stop();base=await start();
   const after=await (await roomCall(roomPath,undefined,otherKey)).json();
   assert.equal(after.round,1);assert.equal(after.year,1454);assert.equal(after.history.length,2);
   assert.equal(after.players[1].stability,69);assert.equal(after.seat,1);
   assert.deepEqual(await (await roomCall(roomPath+'?since=4')).json(),{revision:4});
+  assert.equal((await roomDelete(roomPath,otherSession)).status,403);
+  assert.equal((await roomDelete(roomPath,hostSession)).status,200);
+  assert.equal((await roomCall(roomPath,undefined,hostSession)).status,404);
+  assert.equal((await (await call('rooms',undefined,hostSession)).json()).some(r=>r.id===room.id),false);
+  assert.equal((await roomDelete(roomPath,hostSession)).status,200);
   const saved=await (await call(path)).json();
   assert.equal(saved.startYear,-1);assert.equal(saved.year,2);assert.equal(saved.turn,2);
+  const skipped=await call(path+'/turns',{expectedTurn:saved.turn,action:'skip',interval:'year'});
+  assert.equal(skipped.status,200);
+  const skippedGame=await skipped.json();
+  assert.equal(skippedGame.turn,3);
+  assert.ok(skippedGame.history.some(entry=>entry.action==='trade'));
+  assert.ok(skippedGame.news.some(item=>item.kind==='action'&&item.text.includes('пропущенный год')));
+  assert.equal((await (await call('campaigns')).json()).length,2);
+  const deleteCampaign=(id,key)=>fetch(base+'/v1/campaigns/'+id,{method:'DELETE',headers:{Authorization:'Bearer '+key}});
+  assert.equal((await deleteCampaign(annexGame.id,otherKey)).status,200);
+  assert.equal((await call('campaigns/'+annexGame.id)).status,200);
+  const removed=await deleteCampaign(annexGame.id,token);
+  assert.equal(removed.status,200);
+  assert.deepEqual(await removed.json(),{ok:true,id:annexGame.id});
+  assert.equal((await call('campaigns/'+annexGame.id)).status,404);
   assert.equal((await (await call('campaigns')).json()).length,1);
+  assert.equal((await deleteCampaign(annexGame.id,token)).status,200);
+  const cleanupDb=new DatabaseSync(join(folder,'campaigns.sqlite'));
+  assert.ok(cleanupDb.prepare('SELECT COUNT(*) AS n FROM messages WHERE scope=? AND game=?').get('solo',game.id).n>0);
+  assert.equal((await deleteCampaign(game.id,token)).status,200);
+  assert.equal(cleanupDb.prepare('SELECT COUNT(*) AS n FROM messages WHERE scope=? AND game=?').get('solo',game.id).n,0);
+  assert.equal((await (await call('campaigns')).json()).length,0);
+  cleanupDb.close();
 });
