@@ -1,9 +1,10 @@
 import {messageText} from '../shared/diplomacy.js';
-import {intervals} from '../shared/calendar.js';
+import {intervals,advanceDate} from '../shared/calendar.js';
 import { gameWorld } from '../shared/world.js';
 import { providerConfig } from '../shared/provider.js';
 import { randomBytes, randomUUID, randomInt } from 'node:crypto';
-import { newGame, playTurn, normalizeAction } from '../shared/game.js';
+import { newGame, playTurn, normalizeAction, annexTarget, nationName } from '../shared/game.js';
+import { gameDateYear } from '../shared/vendor/gameDates.js';
 import {matchFilter} from './accounts.js';
 import { envoyReply, interpretOrder } from './advisor.js';
 
@@ -159,7 +160,29 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     if (!gameWorld(state,catalog).nations.includes(game.nation)) throw fail(400,'Выберите державу стартового года.');
     if (state.players.some(p=>p.nation===game.nation)) throw fail(409,'Эта держава уже занята.');
     state.players.push({name,nation:game.nation,treasury:game.treasury,stability:game.stability,
-      influence:game.influence,relations:[],members:[]});
+      influence:game.influence,relations:[],members:[],annexedRegions:[]});
+  }
+  function activePlayer(state,index){
+    const player=state.players[index];
+    return Boolean(player&&!player.left&&!player.pendingNation);
+  }
+  function advanceActive(state,from){
+    const count=state.players.length;
+    let wrapped=false;
+    for(let step=1;step<=count;step++){
+      if(from+step>=count)wrapped=true;
+      const seat=(from+step)%count;
+      if(activePlayer(state,seat))return {seat,wrapped};
+    }
+    return {seat:-1,wrapped:true};
+  }
+  function skipRound(state,next){
+    state.year=next.year;state.date=next.date;state.round++;delete state.batch;
+  }
+  function advanceClock(state){
+    state.date=advanceDate(state.date,state.interval);
+    state.year=gameDateYear(state.date);
+    state.round++;delete state.batch;
   }
   function requireAccount(owner){
     if(!owner.startsWith('account:'))throw fail(401,'Для новой сетевой игры войдите в аккаунт.');
@@ -181,29 +204,54 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     if(!Array.isArray(orders)||orders.length>6||orders.some(item=>!item||typeof item!=='object'))throw fail(400,'Некорректный план хода.');
     for(const item of orders){
       const action=normalizeAction(item.action);
+      const target=typeof item.target==='string'?item.target.trim():'';
+      const region=typeof item.region==='string'?item.region.trim():'';
       if(action==='skip')throw fail(400,'Пропуск времени оформляется ИИ-приказом.');
-      if(action==='annex'&&state.players.some(p=>p.nation===item.target))throw fail(400,'Державы игроков нельзя аннексировать в комнате.');
-      const occupied=state.players.some(p=>p.members.includes(item.target));
-      if(['unite','diplomacy'].includes(action)&&occupied)throw fail(409,'Эта территория уже входит в союз.');
-      if(action==='unite'&&state.players.some(p=>p.nation===item.target))throw fail(400,'Державы игроков сохраняют независимость.');
+      if(action==='annex'){
+        // Resolve through the same code the game uses: the raw string may be a
+        // trimmed name, a region or a nation resolved from a region name.
+        let found;
+        try{found=annexTarget(position,target,region,catalog);}
+        catch(err){throw fail(400,err.message);}
+        if(state.players.some(p=>p!==player&&(p.members||[]).includes(found.source)))
+          throw fail(409,'Эта держава уже аннексирована.');
+      }else{
+        const occupied=state.players.some(p=>(p.members||[]).includes(target));
+        if(['unite','diplomacy'].includes(action)&&occupied)throw fail(409,'Эта территория уже входит в союз.');
+        if(action==='unite'&&state.players.some(p=>p.nation===target))throw fail(400,'Державы игроков сохраняют независимость.');
+      }
     }
     const excluded=state.players.flatMap(p=>[p.nation,...p.members]);
     const clean=orders.map(({action,target,text,region})=>({action:normalizeAction(action),target,text,region}));
-    const next=playTurn(position,{action:order.action,target:order.target,text,orders:clean,news:order.news,narrative:order.narrative,interval:state.interval,expectedTurn:state.round},catalog,excluded);
-    for(const field of ['treasury','influence','stability','relations','members','roads','academies','invitation','achieved'])player[field]=next[field];
-    for(const item of orders)if(item.action==='diplomacy'){
-      const partner=state.players.find(p=>p.nation===item.target);
+    const beforeMembers=new Set(player.members||[]);
+    const next=playTurn(position,{action:order.action,target:order.target,region:order.region,text,orders:clean,news:order.news,narrative:order.narrative,interval:state.interval,expectedTurn:state.round},catalog,excluded);
+    for(const field of ['treasury','influence','stability','relations','members','annexedRegions','roads','academies','invitation','achieved'])player[field]=next[field];
+    for(const nation of next.members||[]){
+      if(beforeMembers.has(nation))continue;
+      const victim=state.players.find(p=>p!==player&&p.nation===nation&&!p.left&&!p.pendingNation);
+      if(!victim)continue;
+      // The player's country is gone: the seat waits for a new nation or leaves.
+      victim.pendingNation=true;
+      victim.relations=[];victim.members=[];victim.annexedRegions=[];
+      db.prepare('DELETE FROM room_orders WHERE room=? AND seat=?').run(row.id,state.players.indexOf(victim));
+      state.news=[...(state.news||[]),{turn:state.round,date:state.date,nation:victim.nation,
+        text:'Держава «'+nationName(victim.nation)+'» перешла под чужую власть. Игрок выбирает свободную страну или покидает игру.'}];
+    }
+    for(const item of orders)if(normalizeAction(item.action)==='diplomacy'){
+      const target=typeof item.target==='string'?item.target.trim():'';
+      const partner=state.players.find(p=>p.nation===target);
       if(partner){
-        const value=next.relations.find(r=>r.nation===partner.nation).value;
-        partner.relations=partner.relations.filter(r=>r.nation!==player.nation).concat({nation:player.nation,value});
+        const value=next.relations.find(r=>r.nation===partner.nation)?.value;
+        if(value!==undefined)partner.relations=partner.relations.filter(r=>r.nation!==player.nation).concat({nation:player.nation,value});
       }
     }
     const event=next.history[0];
     if(ai)event.text=(ai.narrative?ai.narrative+' ':'')+event.text;
     state.history.push(...next.history.map(e=>({...e,nation:player.nation})));
     state.news=[...(state.news||[]),...next.news].slice(-60);
-    state.active=(seat+1)%state.players.length;
-    if(state.active===0){state.year=next.year;state.date=next.date;state.round++;delete state.batch;}
+    const turn=advanceActive(state,seat);
+    state.active=turn.seat;
+    if(turn.wrapped)skipRound(state,next);
     return update(row,state,seat);
   }
   function processBatch(room){
@@ -211,6 +259,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     if(!row)return;
     const state=JSON.parse(row.state);
     if(state.billing!=='host'||state.phase!=='playing'||!state.batch||!hostOnline(room))return;
+    if(state.active<0||!activePlayer(state,state.active))return;
     if(state.batch.round!==state.round){
       state.batch=null;
       try{update(row,state,0);}catch{events?.emit('room',room);}
@@ -425,10 +474,49 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       state.phase='playing';
       return update(row,state,seat);
     }
+    if (operation==='respawn') {
+      const player=state.players[seat];
+      if(!player.pendingNation)throw fail(409,'Сейчас не нужно выбирать державу.');
+      const nation=typeof body.nation==='string'?body.nation.trim():'';
+      const used=state.players.filter(p=>p!==player).flatMap(p=>[p.nation,...(p.members||[])]);
+      if(!nation||used.includes(nation)||!gameWorld(state,catalog).nations.includes(nation))
+        throw fail(400,'Выберите свободную державу этого года.');
+      const fresh=newGame({year:state.startYear,nation,difficulty:state.difficulty},catalog);
+      player.nation=nation;
+      player.treasury=fresh.treasury;player.stability=fresh.stability;player.influence=fresh.influence;
+      player.relations=[];player.members=[];player.annexedRegions=[];
+      player.pendingNation=false;
+      delete player.roads;delete player.academies;delete player.invitation;delete player.achieved;
+      db.prepare('DELETE FROM room_orders WHERE room=? AND seat=?').run(id,seat);
+      if(state.active<0)state.active=seat;
+      state.news=[...(state.news||[]),{turn:state.round,date:state.date,nation,
+        text:'Игрок '+player.name+' продолжает игру за державу «'+nationName(nation)+'».'}];
+      const result=update(row,state,seat);
+      if(state.batch)processBatch(id);
+      return result;
+    }
+    if (operation==='leave') {
+      const player=state.players[seat];
+      if(player.left)return view(row,seat);
+      if(seat===0)throw fail(403,'Создатель комнаты может удалить её вместо выхода.');
+      player.left=true;player.pendingNation=false;
+      db.prepare('DELETE FROM room_orders WHERE room=? AND seat=?').run(id,seat);
+      state.news=[...(state.news||[]),{turn:state.round,date:state.date,nation:player.nation,
+        text:'Игрок '+player.name+' покинул игру.'}];
+      if(state.active===seat){
+        const turn=advanceActive(state,seat);
+        state.active=turn.seat;
+        if(turn.wrapped)advanceClock(state);
+      }
+      const result=update(row,state,seat);
+      if(state.batch)processBatch(id);
+      return result;
+    }
     if (operation==='skip') {
       if (seat!==0) throw fail(403,'Пропуск времени запускает хозяин комнаты.');
       if (state.phase!=='playing') throw fail(409,'Игра ещё не началась.');
       if (state.billing!=='host') throw fail(400,'Пропуск времени хозяином доступен только в host-комнате.');
+      if (state.players[0].pendingNation||state.players[0].left) throw fail(409,'Сначала выберите новую державу.');
       if (state.batch) throw fail(409,'Пропуск времени уже идёт.');
       if (!hostOnline(id)) throw fail(409,'Хозяин должен быть в сети с разблокированным ключом.');
       state.batch={round:state.round,started:Date.now()};
@@ -438,6 +526,9 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     }
     if (operation!=='turns') throw fail(404,'Маршрут не найден.');
     if (state.phase!=='playing') throw fail(409,'Игра ещё не началась.');
+    const player=state.players[seat];
+    if(player.left)throw fail(403,'Вы вышли из игры.');
+    if(player.pendingNation)throw fail(409,'Сначала выберите новую державу.');
     if(state.billing==='host'){
       if(!['order','skip','annex'].includes(body.action))throw fail(400,'В комнате с ИИ хозяина доступны ИИ-приказы, пропуск времени и аннексия.');
       let text;
@@ -467,7 +558,6 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       return {...view(byId(id),seat),queued:true};
     }
     if (state.active!==seat) throw fail(409,'Сейчас ход другого игрока.');
-    const player=state.players[seat];
     const position={...player,id:row.id,objective:state.objective,date:state.date,year:state.year,mapYear:state.mapYear,mapSource:state.mapSource,turn:state.round,history:[]};
     let ai=null;
     if(body.action==='order'){

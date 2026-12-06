@@ -75,9 +75,6 @@ const server = http.createServer(async (req, res) => {
     const path = new URL(req.url, 'http://localhost').pathname;
     if(process.env.FREEHISTORIA_WEB==='1' && !path.startsWith('/v1/'))return serveSite(req,res,path);
     if (path === '/v1/health' && req.method === 'GET') return send(200, { service: 'FreeHISTORIA', version: 1, freeOrders: Boolean(process.env.OLLAMA_MODEL) });
-    if (path === '/v1/history' && req.method==='GET') return send(200, await history(new URL(req.url,'http://localhost').searchParams));
-    const person = /^\/v1\/history\/person\/(Q[1-9]\d*)$/.exec(path);
-    if(person && req.method==='GET') return send(200,await biography(person[1]));
     const peer=req.socket.remoteAddress||'local';
     const forwarded=req.headers['x-real-ip'];
     const ip=peer===process.env.TRUSTED_PROXY && typeof forwarded==='string' && isIP(forwarded)?forwarded:peer;
@@ -86,13 +83,18 @@ const server = http.createServer(async (req, res) => {
     if(auth && req.method==='POST')return send(200,await accounts.authenticate(auth[1],await jsonBody(req),ip));
     const route = /^\/v1\/campaigns(?:\/([^/]+)(?:\/(turns|chat))?)?$/.exec(path);
     const presetRoute=/^\/v1\/presets(?:\/([^/]+)(?:\/(star))?)?$/.exec(path);
-    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat|ai|skip))?)?$/.exec(path);
+    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat|ai|skip|respawn|leave))?)?$/.exec(path);
     const relay = path==='/v1/provider' && req.method==='POST';
     const me=path==='/v1/me',logout=path==='/v1/auth/logout',personalOrder=path==='/v1/me/order',vault=path==='/v1/me/vault';
-    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder && !vault) throw fail(404, 'Маршрут не найден.');
+    const historyRoute=path==='/v1/history' && req.method==='GET';
+    const personRoute=/^\/v1\/history\/person\/(Q[1-9]\d*)$/.exec(path);
+    const person=personRoute && req.method==='GET' ? personRoute[1] : null;
+    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder && !vault && !historyRoute && !person) throw fail(404, 'Маршрут не найден.');
     const token=(req.headers.authorization||'').replace(/^Bearer /,'');
-    if(!req.headers.authorization?.startsWith('Bearer '))throw fail(401,'Требуется вход или ключ игрока.');
+    if(!req.headers.authorization?.startsWith('Bearer '))throw fail(401,'Требуется вход в аккаунт.');
     const owner=accounts.owner(token);
+    if(historyRoute)return send(200,await history(new URL(req.url,'http://localhost').searchParams));
+    if(person)return send(200,await biography(person));
     if(presetRoute)return send(200,presets({id:presetRoute[1],op:presetRoute[2],method:req.method,owner,
       input:req.method==='POST'?await jsonBody(req):{},params:new URL(req.url,'http://localhost').searchParams}));
     if(me||logout||personalOrder||vault){
@@ -109,7 +111,10 @@ const server = http.createServer(async (req, res) => {
       }
       throw fail(405,'Метод не поддерживается.');
     }
-    if (relay) return send(200, await providerRelay(await jsonBody(req,131072)));
+    if (relay) {
+      if(!owner.startsWith('account:'))throw fail(401,'Войдите в аккаунт, чтобы использовать ИИ-провайдера.');
+      return send(200, await providerRelay(await jsonBody(req,131072)));
+    }
     if (roomRoute) {
       const result = await rooms({id:roomRoute[1],operation:roomRoute[2],method:req.method,owner,
         body:req.method==='POST'?await jsonBody(req,65536):{},params:new URL(req.url,'http://localhost').searchParams,since:new URL(req.url,'http://localhost').searchParams.get('since')});

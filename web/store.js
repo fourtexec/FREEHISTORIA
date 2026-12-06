@@ -84,22 +84,15 @@ export async function configure(url) {
   await restoreAccount();
 }
 function token() {
-  const session=localStorage.getItem(sessionKey());
-  if(session)return session;
-  const key = prefix + 'key.' + endpoint;
-  let value = localStorage.getItem(key);
-  if (!value) {
-    value = [...crypto.getRandomValues(new Uint8Array(32))].map(n=>n.toString(16).padStart(2,'0')).join('');
-    localStorage.setItem(key, value);
-  }
-  return value;
+  return localStorage.getItem(sessionKey()) || '';
 }
 async function request(path, body, resource='campaigns', method) {
+  const session=token();
   let response;
   try {
     response = await fetch(endpoint + '/v1/' + resource + path, {
       method: method || (body ? 'POST' : 'GET'), signal: AbortSignal.timeout(['order','skip'].includes(body?.action)||path.includes('/chat')||path==='/order'||resource==='provider'?130000:10000),
-      headers: {Authorization:'Bearer '+token(), ...(body ? {'Content-Type':'application/json'} : {})},
+      headers: {...(session?{Authorization:'Bearer '+session}:{}), ...(body ? {'Content-Type':'application/json'} : {})},
       body: body ? JSON.stringify(body) : undefined
     });
   } catch { throw Error('Не удалось связаться с API. Проверьте подключение в настройках.'); }
@@ -138,6 +131,7 @@ export async function nextTurn(id, order, catalog) {
 
 export function roomRequest(path='',body,method) {
   if (!endpoint) throw Error('Подключите общий сервер в настройках.');
+  if (!account) throw Error('Войдите в аккаунт, чтобы играть на общем сервере.');
   return request(path,body,'rooms',method);
 }
 
@@ -145,6 +139,7 @@ export function authToken(){return token();}
 
 export function relayRequest(body) {
   if (!endpoint) throw Error('Для этого режима подключите игровой сервер.');
+  if (!account) throw Error('Войдите в аккаунт, чтобы использовать ИИ-провайдера на сервере.');
   return request('',body,'provider');
 }
 

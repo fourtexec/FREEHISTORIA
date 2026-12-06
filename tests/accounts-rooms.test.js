@@ -11,7 +11,6 @@ import {DatabaseSync} from 'node:sqlite';
 
 test('account sessions, captcha, vault, personal AI and rooms without server key copies',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'fh-accounts-'));
-  t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const billed=[];
   const model=createServer((req,res)=>{
     billed.push(req.headers.authorization);
@@ -19,10 +18,11 @@ test('account sessions, captcha, vault, personal AI and rooms without server key
   });
   model.listen(0,'127.0.0.1');await once(model,'listening');t.after(()=>model.close());
   const url='http://127.0.0.1:'+model.address().port+'/chat';
-  const child=spawn('./start.sh',['--api-only'],{env:{...process.env,API_PORT:'0',API_HOST:'127.0.0.1',DATA_DIR:dir,TURNSTILE_SITE_KEY:'',TURNSTILE_SECRET_KEY:''},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.execPath,['api/server.js'],{env:{...process.env,NODE_ENV:'test',FREEHISTORIA_TEST_PRIVATE_RELAY:'1',API_PORT:'0',API_HOST:'127.0.0.1',DATA_DIR:dir,TURNSTILE_SITE_KEY:'',TURNSTILE_SECRET_KEY:''},stdio:['ignore','pipe','pipe']});
   t.after(async()=>{if(child.exitCode===null){const stopped=once(child,'exit');child.kill();await stopped;}});
   const port=await new Promise((resolve,reject)=>{child.once('exit',()=>reject(Error('API did not start')));child.stdout.on('data',b=>{const m=/port (\d+)/.exec(b);if(m)resolve(m[1]);});});
   const db=new DatabaseSync(join(dir,'campaigns.sqlite'));t.after(()=>db.close());
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
   async function call(path,body,token){
     const r=await fetch('http://127.0.0.1:'+port+'/v1/'+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined});
     return {status:r.status,data:await r.json()};

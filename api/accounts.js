@@ -82,7 +82,6 @@ export function accountService(db,folder,captcha=captchaService(db)){
     return {token,profile:profile(id)};
   }
   function owner(token){
-    if(/^[0-9a-f]{64}$/.test(token))return digest(token);
     if(/^fh_[0-9a-f]{64}$/.test(token)){
       const session=db.prepare('SELECT account FROM sessions WHERE hash=? AND expires>?').get(digest(token),Date.now());
       if(session)return session.account;

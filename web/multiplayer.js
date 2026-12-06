@@ -238,8 +238,10 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const chat=oldChat && !oldChat.closest('section').hidden?{partner:oldChat.elements.partner.value,text:oldChat.elements.message.value}:null;
       const me=state.players[state.seat], active=state.players[state.active];
       const turn=state.phase==='playing' && state.active===state.seat;
+      const seatNote=p=>p.left?' · вышел':p.pendingNation?' · выбирает державу':(state.phase==='playing'&&p===active?' · ходит':'');
+      const activeName=active?esc(active.name):'ожидание выбора державы';
       main.innerHTML='<div class="heading"><h1>'+ (state.phase==='lobby'?'Лобби кампании':'Совместная кампания')+'</h1><p>'+yearName(state.year)+' · Вы играете за '+esc(nationName(me.nation))+'</p></div>'+
-        '<section class="panel"><h2>Участники</h2><ul class="roster">'+state.players.map((p,i)=>'<li><b>'+esc(p.name)+'</b> · '+esc(nationName(p.nation))+(i===state.seat?' (вы)':'')+(i===state.active&&state.phase==='playing'?' · ходит':'')+'</li>').join('')+'</ul><p id="room-status" role="status"></p></section>';
+        '<section class="panel"><h2>Участники</h2><ul class="roster">'+state.players.map((p,i)=>'<li><b>'+esc(p.name)+'</b> · '+esc(nationName(p.nation))+(i===state.seat?' (вы)':'')+seatNote(p)+'</li>').join('')+'</ul><p id="room-status" role="status"></p></section>';
       const goal=state.objective&&state.objective!=='free'?'<p>Цель · '+esc(objectives[state.objective])+(me.achieved?' · выполнена':'')+'</p>':'';
       const policy=state.billing==='host'
         ? 'В этой комнате только ИИ-приказы. Игроки пишут сколько хотят; ничего не выполняется, пока хозяин не нажмёт «Пропустить время». Ключ в комнате не хранится.'
@@ -285,11 +287,23 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const hostSkip=host&&state.seat===0&&!state.skipping?'<form id="room-skip"><p class="hint">Когда все написали, запустите ИИ: он выполнит накопленные приказы и пропустит время.</p><p class="error"></p><button type="submit" class="primary" '+(!hostOnline||used>=limit?'disabled':'')+'>Пропустить время</button>'+
         (!hostOnline?'<p class="hint">Нет активного подключения хозяина по WebSocket. Пропуск станет доступен после восстановления связи.</p>':used>=limit?'<p class="hint">Лимит ИИ хозяина исчерпан.</p>':'')+'</form>':'';
       const normalForm='<form id="room-turn"><label>Решение<select name="action">'+playable.map(([v,a])=>option(v,a.title)).join('')+orderOption+'</select></label><label id="room-target">Держава<select name="target"></select></label><label id="room-order">Приказ<textarea name="text" maxlength="1000"></textarea></label><p id="room-effect" class="hint"></p>'+planControls+'<p class="error"></p><button type="submit" class="primary">Передать ход</button></form>';
-      const turnControls=host?((hostForm+hostSkip)||(hostHint?'<p class="hint">'+hostHint+'</p>':'')):(state.skipping?'':turn?normalForm:'<p>Очередь обновляется автоматически.</p>');
-      const statusLine=host?'<p><b>'+(state.skipping?'Пропуск времени':turn?'Ваш ход':'Ход '+esc(active.name))+'</b>'+(state.skipping?'':' · приказы можно писать заранее')+'</p>':'<p><b>'+(state.skipping?'Пропуск времени':turn?'Ваш ход':'Ожидание хода')+'</b>'+(state.skipping?'':' · '+esc(active.name))+'</p>';
+      const respawnForm=me.pendingNation
+        ? '<form id="room-respawn"><h2>Выберите новую державу</h2><p class="hint">Вашу страну аннексировали. Возьмите свободную державу этого года или покиньте игру.</p>'+
+          (aiPartners.length?'<label>Держава<select name="nation">'+aiPartners.map(n=>option(n,nationName(n))).join('')+'</select></label><p class="error"></p><button type="submit" class="primary">Играть за эту державу</button>':'<p class="hint">Свободных держав не осталось.</p>')+
+          (state.seat===0?'<p class="hint">Создатель не может выйти: удалите комнату в списке «Ваши комнаты».</p>':'<button type="button" id="room-leave">Покинуть игру</button>')+
+          '</form>'
+        : '';
+      const turnControls=me.left?'<p class="hint">Вы вышли из игры. Комната остаётся доступной для наблюдения.</p>'
+        :me.pendingNation?respawnForm
+        :host?((hostForm+hostSkip)||(hostHint?'<p class="hint">'+hostHint+'</p>':''))
+        :(state.skipping?'':turn?normalForm:'<p>Очередь обновляется автоматически.</p>');
+      const statusLine=me.left?'<p><b>Вы вышли из игры</b></p>'
+        :me.pendingNation?'<p><b>Вашу державу аннексировали</b> · выберите новую страну или покиньте игру</p>'
+        :host?'<p><b>'+(state.skipping?'Пропуск времени':turn?'Ваш ход':active?'Ход '+esc(active.name):'Ожидание выбора державы')+'</b>'+(state.skipping?'':' · приказы можно писать заранее')+'</p>'
+        :'<p><b>'+(state.skipping?'Пропуск времени':turn?'Ваш ход':'Ожидание хода')+'</b>'+(state.skipping?'':' · '+activeName)+'</p>';
       const controls=goal+'<p>'+policy+'</p>'+hostAiNotice()+aiStatus()+orderHint+statusLine+
         turnControls+
-        '<details class="seats"><summary>Участники · '+state.players.length+'</summary><ul>'+state.players.map(p=>'<li>'+esc(p.name)+' · '+esc(nationName(p.nation))+'</li>').join('')+'</ul></details><p id="room-status" role="status"></p>';
+        '<details class="seats"><summary>Участники · '+state.players.length+'</summary><ul>'+state.players.map(p=>'<li>'+esc(p.name)+' · '+esc(nationName(p.nation))+seatNote(p)+'</li>').join('')+'</ul></details><p id="room-status" role="status"></p>';
       main.innerHTML=board({name:esc(nationName(me.nation)),date:dateLabel(state.date,state.year),summary:(state.title?esc(state.title)+' · ':'')+'Раунд '+(state.round+1),turn:controls,stats,news,room:true});
       const show=bindBoard(main);
       if(openNews&&!state.skipping){openNews=false;show('news');}
@@ -304,6 +318,16 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       }
       drawMap($('room-map'),game,inspect).then(fn=>{focus=fn;}).catch(()=>{if(current())$('room-status').textContent='Карту не удалось загрузить.';});
       const turnForm=$('room-turn');
+      onSubmit('room-respawn',async f=>{
+        try{await send('respawn',{nation:f.nation.value});}
+        catch(err){notify?.(err.message);throw err;}
+      });
+      const leaveButton=$('room-leave');
+      if(leaveButton)leaveButton.onclick=async()=>{
+        if(!confirm('Покинуть игру? Вы сможете наблюдать за комнатой, но не ходить.'))return;
+        try{await send('leave');}
+        catch(err){notify?.(err.message);}
+      };
       if(host){
         if(turnForm)onSubmit('room-turn',async f=>{
           const revision=state.revision;

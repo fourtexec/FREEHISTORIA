@@ -99,7 +99,7 @@ export function playTurn(previous, { action, target, region, expectedTurn, order
   return game;
 }
 const regionKey=value=>String(value??'').trim().toLocaleLowerCase('ru');
-function annexTarget(game,target,region,catalog){
+export function annexTarget(game,target,region,catalog){
   const world=gameWorld(game,catalog);
   let source=typeof target==='string'?target.trim():'';
   let wanted=typeof region==='string'?region.trim():'';

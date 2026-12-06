@@ -8,7 +8,6 @@ import {newGame,playTurn} from '../shared/game.js';
 import {batchPrompt} from '../shared/orders.js';
 import {buildPayload,providerConfig} from '../shared/provider.js';
 import {allowedEndpoint,providerRelay} from '../api/relay.js';
-import {createServer} from 'node:http';
 
 test('annual map, changing polity, composition and legacy save',()=>{
   const first=worldAt(1804,catalog),next=worldAt(1805,catalog);
@@ -51,35 +50,35 @@ test('a round accepts many player orders and passes all of them to the model',()
   assert.throws(()=>batchPrompt(game,['x'.repeat(1001)],catalog),/1000 символов/);
 });
 
-test('relay accepts any HTTP(S) endpoint',()=>{
+test('relay accepts public HTTP(S) endpoints and rejects private or unusual ones',()=>{
   assert.equal(allowedEndpoint('https://api.example.org/v1/chat'),true);
   assert.equal(allowedEndpoint('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'),true);
-  assert.equal(allowedEndpoint('http://127.0.0.1:11434/api/chat'),true);
-  assert.equal(allowedEndpoint('http://localhost:8080/v1/chat'),true);
   assert.equal(allowedEndpoint('http://api.example.org/v1/chat'),true);
-  assert.equal(allowedEndpoint('http://192.168.1.50:8080/v1/chat'),true);
+  assert.equal(allowedEndpoint('http://127.0.0.1/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://localhost/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://192.168.1.50/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://169.254.169.254/latest/meta-data/'),false);
+  assert.equal(allowedEndpoint('http://[::1]/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://[::7f00:1]/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://[::ffff:127.0.0.1]/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://[::ffff:7f00:1]/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://[64:ff9b::7f00:1]/v1/chat'),false);
+  assert.equal(allowedEndpoint('http://api.example.org:22/v1/chat'),false);
   assert.equal(allowedEndpoint('ftp://api.example.org/v1/chat'),false);
   assert.equal(allowedEndpoint('https://user:pass@api.example.org/v1/chat'),false);
 });
 
-test('relay reports the provider status and error without leaking query keys',async t=>{
-  const server=createServer((req,res)=>{
-    res.writeHead(404,{'Content-Type':'application/json'});
-    res.end(JSON.stringify({error:{message:'model demo-not-found does not exist'}}));
-  });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>server.close());
-  const {port}=server.address();
-  await assert.rejects(
-    providerRelay({url:'http://127.0.0.1:'+port+'/v1/chat/completions?key=secret',headers:{},body:{}}),
-    err=>{
-      assert.match(err.message,/HTTP 404/);
-      assert.match(err.message,/model demo-not-found does not exist/);
-      assert.match(err.message,/\/v1\/chat\/completions/);
-      assert.ok(!err.message.includes('secret'));
-      return true;
-    }
-  );
+test('relay refuses loopback and metadata endpoints before connecting',async()=>{
+  for(const url of ['http://127.0.0.1/v1/chat','http://localhost/v1/chat','http://169.254.169.254/latest/meta-data/']){
+    await assert.rejects(
+      providerRelay({url,headers:{},body:{}}),
+      err=>{
+        assert.equal(err.status,403);
+        assert.ok(!err.message.includes('secret'));
+        return true;
+      }
+    );
+  }
 });
 
 test('Wikidata RDF uses astronomical years for ancient office terms',()=>{

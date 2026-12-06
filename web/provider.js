@@ -1,5 +1,5 @@
 import {buildPayload} from './shared/provider.js';
-import {batchPrompt,orderPrompt,parseOrder,parseSkip,pick,skipPrompt} from './shared/orders.js';
+import {pick} from './shared/orders.js';
 import {relayRequest,account,accountOrder,accountOrders,readVault,writeVault} from './store.js';
 import {unlocked,lock,createEnvelope,openEnvelope,reseal} from './vault.js';
 
@@ -41,7 +41,7 @@ function form(panel,cfg,after){
     <div id="custom-provider"><label>Заголовок ключа<input name="header"></label><label>Префикс ключа<input name="prefix"></label>
     <label>Тело запроса JSON<textarea name="template" rows="4"></textarea></label><small>{{prompt}} и {{model}} заменяются в строках JSON.</small>
     <label>Путь к тексту в ответе<input name="path"></label></div>
-    <p class="hint">${account?'Ключ шифруется в браузере и хранится на сервере только шифротекстом. При запросе браузер отправляет ключ серверу, и он использует его в памяти, не сохраняя.':'Ключ хранится в этой вкладке и при каждом запросе передаётся подключённому игровому серверу. Войдите в аккаунт, чтобы сохранять настройки между устройствами.'}</p>
+    <p class="hint">${account?'Ключ шифруется в браузере и хранится на сервере только шифротекстом. При запросе браузер отправляет ключ серверу, и он использует его в памяти, не сохраняя.':'Ключ хранится только в этой вкладке. Серверный ИИ и общий сервер доступны после входа в аккаунт.'}</p>
     <p class="hint" id="provider-test" role="status" aria-live="polite"></p><p class="error" role="alert"></p><button class="primary">Сохранить провайдера</button><button type="button" id="test-provider" class="text-action">Проверить подключение</button>${account?'<button type="button" id="lock-key" class="text-action">Заблокировать</button>':''}<button type="button" id="forget-key" class="text-action">Удалить ключ</button></form>`;
   const box=panel.querySelector('#provider-form'),f=box.elements;
   for(const [key,preset] of Object.entries(presets))f.type.add(new Option(preset.label,key));
@@ -112,14 +112,8 @@ export function providerSettings(open,after,refresh=()=>{}){
 export async function resolvePersonalOrder(game,order,catalog) {
   const cfg=provider();
   if(!['order','skip'].includes(order.action) || !cfg)return order;
-  let answer;
-  if(account)answer=await accountOrder(game,order,cfg);
-  else{
-    const skip=order.action==='skip';
-    const {url,headers,body,path}=buildPayload(cfg,skip?skipPrompt(game,order,catalog):orderPrompt(game,order,catalog));
-    const response=await relayRequest({url,headers,body});
-    answer=skip?parseSkip(response,path):parseOrder(response,path);
-  }
+  if(!account)throw Error('Войдите в аккаунт, чтобы использовать ИИ-провайдера.');
+  const answer=await accountOrder(game,order,cfg);
   if(order.action==='skip'){
     return {...order,action:'plan',orders:answer.orders?.length?answer.orders:[{action:'wait'}],...(answer.news?.length?{news:answer.news}:{})};
   }
@@ -134,7 +128,6 @@ export async function resolvePersonalOrders(game,orders,catalog) {
   const list=(Array.isArray(orders)?orders:[]).map(item=>typeof item==='string'?item:item?.text)
     .filter(text=>typeof text==='string'&&text.trim()).map(text=>text.trim());
   if(!list.length)return {action:'plan',orders:[{action:'wait'}]};
-  if(account)return accountOrders(game,list,cfg);
-  const {url,headers,body,path}=buildPayload(cfg,batchPrompt(game,list,catalog));
-  return parseSkip(await relayRequest({url,headers,body}),path);
+  if(!account)throw Error('Войдите в аккаунт, чтобы использовать ИИ-провайдера.');
+  return accountOrders(game,list,cfg);
 }

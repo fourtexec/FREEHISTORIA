@@ -2,7 +2,7 @@ import {calendarYear} from './shared/vendor/gameDates.js';
 import {biography} from './shared/person.js';
 import {yearName,nationName} from './shared/game.js';
 import {bundledFacts,fetchFacts} from './shared/facts.js';
-import {apiUrl} from './store.js';
+import {apiUrl,authToken} from './store.js';
 
 const factsCache=new Map();
 const profiles=new Map();
@@ -18,10 +18,12 @@ function personDetails(parent,entry) {
     try {
       let person=profiles.get(entry.qid);
       if(!person) {
-        if(apiUrl()){
-          const r=await fetch(apiUrl()+'/v1/history/person/'+entry.qid,{signal:AbortSignal.timeout(35000)});
-          if(!r.ok)throw Error();person=await r.json();
-        }else person=await biography(entry.qid);
+        const session=apiUrl()&&authToken();
+        if(session){
+          const r=await fetch(apiUrl()+'/v1/history/person/'+entry.qid,{headers:{Authorization:'Bearer '+session},signal:AbortSignal.timeout(35000)});
+          if(r.ok)person=await r.json();
+        }
+        if(!person)person=await biography(entry.qid);
         profiles.set(entry.qid,person);
       }
       content.replaceChildren();
@@ -86,18 +88,24 @@ export function dossier(parent,world,nation,game=null) {
       const cacheKey=row.qid+'_'+world.year;
       let entries=load.dataset.loaded?undefined:factsCache.get(cacheKey), status;
       load.dataset.loaded='yes';
-      if(!entries && apiUrl()){
-        const params=new URLSearchParams({year:world.year,nation,facts:'1'});
-        const res=await fetch(apiUrl()+'/v1/history?'+params,{signal:AbortSignal.timeout(23000)});
-        if(!res.ok)throw Error();
-        const data=await res.json();entries=data.facts;status=data.factsStatus;
-      }else if(!entries){
-        const key=row.qid+'_'+world.year;
-        if(bundledFacts.includes(key)){
-          const seed=await fetch('./history/'+key+'.json');
-          if (seed.ok)entries=await seed.json();
+      if(!entries){
+        let loaded=false;
+        const session=apiUrl()&&authToken();
+        if(session){
+          const params=new URLSearchParams({year:world.year,nation,facts:'1'});
+          const res=await fetch(apiUrl()+'/v1/history?'+params,{headers:{Authorization:'Bearer '+session},signal:AbortSignal.timeout(23000)});
+          if(res.ok){
+            const data=await res.json();entries=data.facts;status=data.factsStatus;loaded=true;
+          }
         }
-        entries??=await fetchFacts(row.qid,world.year);
+        if(!loaded){
+          const key=row.qid+'_'+world.year;
+          if(bundledFacts.includes(key)){
+            const seed=await fetch('./history/'+key+'.json');
+            if (seed.ok)entries=await seed.json();
+          }
+          entries??=await fetchFacts(row.qid,world.year);
+        }
       }
       if(status==='unavailable')throw Error();
       factsCache.set(cacheKey,entries);

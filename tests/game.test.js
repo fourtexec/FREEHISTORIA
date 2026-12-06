@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
-import { randomBytes, randomUUID,createHash } from 'node:crypto';
+import { randomUUID,createHash } from 'node:crypto';
 import { newGame, mapYearFor, playTurn, scenarios } from '../shared/game.js';
 
 const catalog = JSON.parse(readFileSync(new URL('../shared/catalog.json',import.meta.url)));
@@ -32,7 +32,6 @@ test('embassies, prerequisites and territorial changes', () => {
 });
 test('API isolates owners, persists games and commits one concurrent turn', async t => {
   const folder=mkdtempSync(join(tmpdir(),'freehistoria-test-'));
-  t.after(()=>rmSync(folder,{recursive:true,force:true}));
   const model=createServer(async (req,res)=>{
     let raw='';for await(const chunk of req)raw+=chunk;
     const request=JSON.parse(raw),system=request.messages?.[0]?.content||'';
@@ -54,8 +53,17 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   }
   async function stop(){if(child && child.exitCode===null && !child.signalCode){const done=once(child,'exit');child.kill();await done;}}
   t.after(stop);
+  t.after(()=>rmSync(folder,{recursive:true,force:true}));
   let base=await start();
-  const token=randomBytes(32).toString('hex');
+  const db=new DatabaseSync(join(folder,'campaigns.sqlite'));
+  async function accountSession(name){
+    const c=await (await fetch(base+'/v1/auth/challenge')).json();
+    const answer='05732';
+    db.prepare('UPDATE captcha SET digest=? WHERE id=?').run(createHash('sha256').update(c.id+answer).digest('hex'),c.id);
+    const response=await fetch(base+'/v1/auth/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:name,password:'integration-test-pass',captcha:{id:c.id,answer}})});
+    return (await response.json()).token;
+  }
+  const token=await accountSession('Solo'),otherKey=await accountSession('Other');
   const call=(path,body,key=token)=>fetch(base+'/v1/'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
   const preflight=await fetch(base+'/v1/campaigns',{method:'OPTIONS',headers:{Origin:'https://example.github.io'}});
   assert.equal(preflight.headers.get('access-control-allow-origin'),'https://example.github.io');
@@ -68,7 +76,6 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   const game=await created.json();
   assert.equal((await call('campaigns',input)).status,200);
   const path='campaigns/'+game.id;
-  const otherKey=randomBytes(32).toString('hex');
   assert.equal((await call(path,undefined,otherKey)).status,404);
   const partner=worldAt(game.mapYear,catalog,game.mapSource).nations.find(n=>n!==game.nation);
   const envoy=await call(path+'/chat?partner='+encodeURIComponent(partner),{text:'Обсудим торговлю',model:true});
@@ -81,14 +88,7 @@ test('API isolates owners, persists games and commits one concurrent turn', asyn
   assert.equal(ai.status,200);const aiGame=await ai.json();assert.match(aiGame.history[1].text,/Открыта ярмарка/);
   assert.ok(aiGame.news.some(item=>item.kind==='action'&&item.text.includes('ярмарка')));
   // Two independent identities share the map, while only the active seat can move.
-  const db=new DatabaseSync(join(folder,'campaigns.sqlite'));
-  async function roomAccount(name){
-    const c=await (await call('auth/challenge')).json();
-    const answer='05732';
-    db.prepare('UPDATE captcha SET digest=? WHERE id=?').run(createHash('sha256').update(c.id+answer).digest('hex'),c.id);
-    return (await (await call('auth/register',{username:name,password:'integration-test-pass',captcha:{id:c.id,answer}})).json()).token;
-  }
-  const hostSession=await roomAccount('Historian'),otherSession=await roomAccount('Traveler');db.close();
+  const hostSession=await accountSession('Historian'),otherSession=await accountSession('Traveler');db.close();
   const roomCall=(path,body,key)=>call(path,body,key===otherKey?otherSession:hostSession);
   const roomDelete=(path,key)=>fetch(base+'/v1/'+path,{method:'DELETE',headers:{Authorization:'Bearer '+key}});
   const roomBody={id:randomUUID(),name:'Айше',year:1453,nation:'Ottoman Empire'};
