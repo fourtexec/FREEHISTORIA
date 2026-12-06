@@ -91,6 +91,9 @@ async function resolveSafe(value) {
   return { url, port, host, address: normalizeIp(chosen.address), family: chosen.family };
 }
 
+const networkMessage = error => 'Нет ответа от провайдера' +
+  (typeof error?.code === 'string' && /^[A-Z0-9_]{2,40}$/.test(error.code) ? ' (' + error.code + ')' : '') + '.';
+
 function requestProvider({ url, port, host, address, family }, headers, payload) {
   return new Promise((resolve, reject) => {
     let settled = false, timedOut = false;
@@ -102,6 +105,9 @@ function requestProvider({ url, port, host, address, family }, headers, payload)
       port,
       path: url.pathname + url.search,
       headers: Object.fromEntries(headers.entries()),
+      // One connection per request: a pooled keep-alive socket can be closed by
+      // the provider and then fail the next write with ECONNRESET.
+      agent: false,
       // Pin the connection to the address that was validated above: no second DNS lookup.
       lookup: (_hostname, options, callback) => options?.all
         ? callback(null, [{ address, family }])
@@ -126,11 +132,11 @@ function requestProvider({ url, port, host, address, family }, headers, payload)
         }
         finish(resolve, Buffer.concat(chunks).toString('utf8'));
       });
-      response.on('error', () => finish(reject, fail(502, 'Нет ответа от провайдера.')));
+      response.on('error', err => finish(reject, fail(502, networkMessage(err))));
     });
-    request.on('error', () => finish(reject, fail(502, timedOut
+    request.on('error', err => finish(reject, fail(502, timedOut
       ? 'Провайдер не ответил за ' + Math.round(PROVIDER_TIMEOUT / 1000) + ' секунд.'
-      : 'Нет ответа от провайдера.')));
+      : networkMessage(err))));
     request.setTimeout(PROVIDER_TIMEOUT, () => { timedOut = true; request.destroy(); });
     request.end(payload);
   });

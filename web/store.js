@@ -52,6 +52,10 @@ export function accountOrders(game,orders,provider){
   const history=(game.history||[]).slice(-3).map(({date,year:eventYear,action,text})=>({date,year:eventYear,action,text}));
   return request('/order',{game:{year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history},orders,provider},'me');
 }
+export function accountChat(game,partner,text,transcript,provider){
+  const {year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history,briefing,date}=game;
+  return request('/chat',{game:{year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history,briefing,date},partner,text,transcript,provider},'me');
+}
 export async function readVault(){return (await request('/vault',undefined,'me')).envelope;}
 export async function writeVault(envelope){return (await request('/vault',{envelope},'me')).envelope;}
 let endpoint = '';

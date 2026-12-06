@@ -71,7 +71,7 @@ export async function envoyReply(game,partner,text,transcript,cfg=null){
     const {url,headers,body,path}=buildPayload(cfg,role+' '+JSON.stringify(context));
     let answer;
     try{answer=pick(await providerRelay({url,headers,body}),path);}
-    catch{throw Object.assign(Error('Провайдер не ответил. Повторите сообщение или проверьте ключ.'),{status:502});}
+    catch(err){throw Object.assign(Error(err?.message||'Провайдер не ответил. Повторите сообщение или проверьте ключ.'),{status:err?.status||502});}
     if(typeof answer!=='string'||!answer.trim())throw Object.assign(Error('Провайдер не вернул текст ответа делегации.'),{status:502});
     return answer.trim().slice(0,2000);
   }

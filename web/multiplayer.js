@@ -6,7 +6,7 @@ import {worldAt,gameWorld} from './shared/world.js';
 import {configure,apiUrl,freeOrders,roomRequest,requestId,account,saveSettings} from './store.js';
 import {icon} from './icons.js';
 import {roomSocket} from './room-socket.js';
-import {provider,resolvePersonalOrder,resolvePersonalOrders} from './provider.js';
+import {provider,resolvePersonalOrder,resolvePersonalOrders,resolvePersonalChat} from './provider.js';
 import {drawMap} from './map.js';
 import {dossier} from './dossier.js';
 import {newsPanel} from './news.js';
@@ -221,6 +221,17 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
     }
     async function handleAiRequest(request){
       if(!current()||!request||state.seat!==0)return;
+      if(request.kind==='chat'){
+        try{
+          const reply=await resolvePersonalChat(request.game,request.partner,request.text,request.transcript);
+          await roomRequest('/'+id+'/chat-ai',{request:request.id,reply});
+        }catch(err){
+          const message=err.message||'Хозяин не смог ответить за ИИ-державу.';
+          notify?.(message);
+          try{await roomRequest('/'+id+'/chat-ai',{request:request.id,error:message});}catch{}
+        }
+        return;
+      }
       if(request.round<state.round||request.revision<state.revision)return;
       try{
         if(!provider())throw Error('Хозяин не разблокировал ключ в «ИИ-провайдер».');
@@ -312,6 +323,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       let focus;
       const inspect=target=>{dossier($('room-dossier'),world,target);show('country');};
       refreshChat=setupBoardTools(main,{game:{...game,id},catalog,room:true,nations:gameWorld(state,catalog).nations,provider:provider(),
+        hostAnswers:state.billing==='host',
         partners:state.players.filter(p=>p!==me).map(p=>p.nation),aiPartners,onFind:n=>{focus?.(n);inspect(n);}});
       if(chat){
         const form=$('diplomatic-form');form.elements.partner.value=chat.partner;form.elements.message.value=chat.text;show('chat');refreshChat();

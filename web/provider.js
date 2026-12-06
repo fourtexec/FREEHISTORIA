@@ -1,6 +1,6 @@
 import {buildPayload} from './shared/provider.js';
 import {pick} from './shared/orders.js';
-import {relayRequest,account,accountOrder,accountOrders,readVault,writeVault} from './store.js';
+import {relayRequest,account,accountOrder,accountOrders,accountChat,readVault,writeVault} from './store.js';
 import {unlocked,lock,createEnvelope,openEnvelope,reseal} from './vault.js';
 
 const storage='freehistoria.provider.v1';
@@ -130,4 +130,11 @@ export async function resolvePersonalOrders(game,orders,catalog) {
   if(!list.length)return {action:'plan',orders:[{action:'wait'}]};
   if(!account)throw Error('Войдите в аккаунт, чтобы использовать ИИ-провайдера.');
   return accountOrders(game,list,cfg);
+}
+
+export async function resolvePersonalChat(game,partner,text,transcript) {
+  const cfg=provider();
+  if(!cfg)throw Error('Разблокируйте ИИ-провайдера, чтобы отвечать за ИИ-державы.');
+  if(!account)throw Error('Войдите в аккаунт, чтобы использовать ИИ-провайдера.');
+  return (await accountChat(game,partner,text,transcript,cfg)).reply;
 }

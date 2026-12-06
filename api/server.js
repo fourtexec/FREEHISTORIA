@@ -83,13 +83,13 @@ const server = http.createServer(async (req, res) => {
     if(auth && req.method==='POST')return send(200,await accounts.authenticate(auth[1],await jsonBody(req),ip));
     const route = /^\/v1\/campaigns(?:\/([^/]+)(?:\/(turns|chat))?)?$/.exec(path);
     const presetRoute=/^\/v1\/presets(?:\/([^/]+)(?:\/(star))?)?$/.exec(path);
-    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat|ai|skip|respawn|leave))?)?$/.exec(path);
+    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat-ai|chat|ai|skip|respawn|leave))?)?$/.exec(path);
     const relay = path==='/v1/provider' && req.method==='POST';
-    const me=path==='/v1/me',logout=path==='/v1/auth/logout',personalOrder=path==='/v1/me/order',vault=path==='/v1/me/vault';
+    const me=path==='/v1/me',logout=path==='/v1/auth/logout',personalOrder=path==='/v1/me/order',personalChat=path==='/v1/me/chat',vault=path==='/v1/me/vault';
     const historyRoute=path==='/v1/history' && req.method==='GET';
     const personRoute=/^\/v1\/history\/person\/(Q[1-9]\d*)$/.exec(path);
     const person=personRoute && req.method==='GET' ? personRoute[1] : null;
-    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder && !vault && !historyRoute && !person) throw fail(404, 'Маршрут не найден.');
+    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder && !vault && !historyRoute && !person && !personalChat) throw fail(404, 'Маршрут не найден.');
     const token=(req.headers.authorization||'').replace(/^Bearer /,'');
     if(!req.headers.authorization?.startsWith('Bearer '))throw fail(401,'Требуется вход в аккаунт.');
     const owner=accounts.owner(token);
@@ -97,7 +97,7 @@ const server = http.createServer(async (req, res) => {
     if(person)return send(200,await biography(person));
     if(presetRoute)return send(200,presets({id:presetRoute[1],op:presetRoute[2],method:req.method,owner,
       input:req.method==='POST'?await jsonBody(req):{},params:new URL(req.url,'http://localhost').searchParams}));
-    if(me||logout||personalOrder||vault){
+    if(me||logout||personalOrder||personalChat||vault){
       if(!owner.startsWith('account:'))throw fail(401,'Войдите в аккаунт.');
       if(me && req.method==='GET')return send(200,accounts.profile(owner));
       if(me && req.method==='POST')return send(200,accounts.update(owner,await jsonBody(req,32768)));
@@ -108,6 +108,17 @@ const server = http.createServer(async (req, res) => {
         const {game,order,orders,provider}=await jsonBody(req,1048576);
         if(Array.isArray(orders))return send(200,await providerOrders(providerConfig(provider),game,orders,catalog));
         return send(200,await providerOrder(providerConfig(provider),game,order,catalog));
+      }
+      if(personalChat && req.method==='POST'){
+        const {game,partner,text,transcript,provider}=await jsonBody(req,1048576);
+        if(!game||typeof game!=='object'||!Array.isArray(game.relations)||!Array.isArray(game.history))
+          throw fail(400,'Некорректный контекст переписки.');
+        if(typeof partner!=='string'||!partner.trim())throw fail(400,'Не указана держава.');
+        const history=Array.isArray(transcript)?transcript
+          .filter(item=>item&&typeof item.sender==='string'&&typeof item.text==='string')
+          .slice(-20).map(item=>({sender:item.sender,text:item.text})):[];
+        const reply=await envoyReply(game,partner.trim(),messageText(text),history,providerConfig(provider));
+        return send(200,{reply});
       }
       throw fail(405,'Метод не поддерживается.');
     }

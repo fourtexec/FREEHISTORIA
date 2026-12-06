@@ -59,6 +59,10 @@ test('account sessions, captcha, vault, personal AI and rooms without server key
   const chat='campaigns/'+solo.id+'/chat?partner=Russia';
   assert.equal((await call(chat,{text:'Обсудим союз'},host)).status,422);
   assert.equal((await call(chat,{text:'Обсудим союз',provider:{...provider,key:'chat-test-key'}},host)).data.length,2);
+  const personalChat=await call('me/chat',{game:{nation:'Germany',year:2026,date:'2026',briefing:'',relations:[],history:[]},partner:'Russia',text:'Обсудим нейтралитет',transcript:[],provider:{...provider,key:'me-chat-key'}},host);
+  assert.equal(personalChat.status,200);
+  assert.equal(personalChat.data.reply,'{"action":"trade"}');
+  assert.equal(billed.at(-1),'Bearer me-chat-key');
   billed.length=0;
   assert.equal((await call(chat,undefined,guest)).status,404);
   assert.equal((await call(chat,undefined,host)).data[0].text,'Обсудим союз');
@@ -253,6 +257,8 @@ test('account sessions, captcha, vault, personal AI and rooms without server key
   assert.equal(hostState.skipping,true);
   assert.equal(hostState.active,1);
   assert.equal(hostState.round,0);
+  assert.equal(hostState.date,'2026-01-01');
+  assert.equal(hostState.news.find(item=>item.text==='Хозяин выполнил оба приказа.').date,'2026-01-01');
   assert.ok(hostState.news.some(item=>item.text==='Хозяин выполнил оба приказа.'));
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,2);
 
@@ -266,6 +272,8 @@ test('account sessions, captcha, vault, personal AI and rooms without server key
   assert.equal(hostState.skipping,false);
   assert.equal(hostState.active,0);
   assert.equal(hostState.round,1);
+  assert.equal(hostState.date,'2027-01-01');
+  assert.equal(hostState.news.find(item=>item.text==='Гость выполнил оба приказа.').date,'2027-01-01');
   assert.ok(hostState.news.some(item=>item.text==='Гость выполнил оба приказа.'));
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=?').get(hostRoom.id).n,0);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(hostRoom.id).n,2);

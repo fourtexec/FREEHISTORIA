@@ -40,9 +40,13 @@ export function bindPlan(form,key,getOrder){
   };
 }
 
-export function setupBoardTools(root,{game,catalog,partners,nations,onFind,room=false,chat=false,provider=null,aiPartners=null}){
+export function setupBoardTools(root,{game,catalog,partners,nations,onFind,room=false,chat=false,provider=null,aiPartners=null,hostAnswers=false}){
   const form=root.querySelector('#diplomatic-form'),select=form.elements.partner,log=form.querySelector('.transcript');
   const error=form.querySelector('.error');
+  if(room&&hostAnswers){
+    const hint=form.querySelector('.hint');
+    if(hint)hint.textContent='Личная переписка с игроками комнаты и ИИ-державами. В этой комнате ответы ИИ-держав готовит браузер хозяина за его счёт.';
+  }
   const order=(a,b)=>nationName(a).localeCompare(nationName(b),'ru');
   const aiList=aiPartners||(chat?partners:[]),aiSet=new Set(aiList);
   for(const n of [...new Set([...partners,...aiList])].sort(order))

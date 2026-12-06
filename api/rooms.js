@@ -76,6 +76,16 @@ export function roomService(db, catalog, accounts,messages,events=null) {
   // Ключ хозяина не хранится в комнате: запрос выполняет его браузер.
   const presence=new Map();
   const pendingBatches=new Map();
+  const pendingChats=new Map();
+  function cleanChats(room){
+    const cutoff=Date.now()-130000;
+    for(const [id,entry] of pendingChats)if(entry.room===room&&entry.at<cutoff)pendingChats.delete(id);
+  }
+  function emitChat(entry,force=false){
+    if(!force&&entry.last&&Date.now()-entry.last<5000)return;
+    entry.last=Date.now();
+    events?.emit('ai',{room:entry.room,request:entry.request});
+  }
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); db.exec('COMMIT'); return result; }
@@ -111,6 +121,8 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         // При переподключении хозяина повторяем запрос, который мог потеряться.
         if(!wasHostOnline)for(const [batch,entry] of pendingBatches)if(entry.room===room)pendingBatches.delete(batch);
         processBatch(room);
+        cleanChats(room);
+        for(const entry of pendingChats.values())if(entry.room===room)emitChat(entry);
       }else for(const [batch,entry] of pendingBatches)if(entry.room===room)pendingBatches.delete(batch);
     }
   }
@@ -148,8 +160,10 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     const changes = db.prepare('UPDATE rooms SET state=?, revision=revision+1 WHERE id=? AND revision=?')
       .run(JSON.stringify(state), row.id, row.revision).changes;
     if (!changes) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
-    const round=Number.isInteger(state.round)?state.round:0,active=Number.isInteger(state.active)?state.active:0;
-    db.prepare('DELETE FROM room_orders WHERE room=? AND (round<? OR (round=? AND seat<?))').run(row.id,round,round,active);
+    const round=Number.isInteger(state.round)?state.round:0;
+    // Keep orders of the current round: they may still be waiting for the
+    // host's AI reply. Only older rounds are stale.
+    db.prepare('DELETE FROM room_orders WHERE room=? AND round<?').run(row.id,round);
     const next=view(byId(row.id), seat);
     events?.emit('room', row.id);
     return next;
@@ -176,6 +190,19 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     }
     return {seat:-1,wrapped:true};
   }
+  function pendingOrders(room,round){
+    return db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=? AND round=?').get(room,round).n;
+  }
+  function pendingSeat(state,room,from){
+    const count=state.players.length;
+    for(let step=1;step<=count;step++){
+      const seat=(from+step)%count;
+      if(!activePlayer(state,seat))continue;
+      const n=db.prepare('SELECT COUNT(*) AS n FROM room_orders WHERE room=? AND round=? AND seat=?').get(room,state.round,seat).n;
+      if(n)return seat;
+    }
+    return -1;
+  }
   function skipRound(state,next){
     state.year=next.year;state.date=next.date;state.round++;delete state.batch;
   }
@@ -194,7 +221,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
   function chatGame(state,seat){
     const player=state.players[seat];
     return {nation:player.nation,date:state.date,year:state.year,briefing:state.briefing||'',
-      relations:player.relations||[],members:player.members||[],history:state.history||[]};
+      relations:player.relations||[],members:player.members||[],history:(state.history||[]).slice(-4)};
   }
   function applyOrder(row,state,seat,text,ai,body=null){
     const player=state.players[seat];
@@ -245,13 +272,24 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         if(value!==undefined)partner.relations=partner.relations.filter(r=>r.nation!==player.nation).concat({nation:player.nation,value});
       }
     }
+    const turn=advanceActive(state,seat);
+    // The round date must not move while somebody still has an unexecuted
+    // order: keep the clock and the round until the queue is empty.
+    const pending=pendingOrders(row.id,state.round);
+    const completesRound=turn.wrapped&&pending===0;
+    const eventDate=completesRound?next.date:state.date;
+    const eventYear=completesRound?next.year:state.year;
     const event=next.history[0];
     if(ai)event.text=(ai.narrative?ai.narrative+' ':'')+event.text;
-    state.history.push(...next.history.map(e=>({...e,nation:player.nation})));
-    state.news=[...(state.news||[]),...next.news].slice(-60);
-    const turn=advanceActive(state,seat);
-    state.active=turn.seat;
-    if(turn.wrapped)skipRound(state,next);
+    state.history.push(...next.history.map(e=>({...e,nation:player.nation,date:eventDate,year:eventYear})));
+    state.news=[...(state.news||[]),...next.news.map(item=>({...item,date:eventDate}))].slice(-60);
+    if(turn.wrapped&&pending>0){
+      const nextSeat=pendingSeat(state,row.id,seat);
+      state.active=nextSeat>=0?nextSeat:turn.seat;
+    }else{
+      state.active=turn.seat;
+      if(turn.wrapped)skipRound(state,next);
+    }
     return update(row,state,seat);
   }
   function processBatch(room){
@@ -384,6 +422,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       });
       presence.delete(id);
       for(const [batch,entry] of pendingBatches)if(entry.room===id)pendingBatches.delete(batch);
+      for(const [chat,entry] of pendingChats)if(entry.room===id)pendingChats.delete(chat);
       events?.emit('deleted',id);
       return {ok:true,id};
     }
@@ -401,6 +440,22 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         const text=messageText(body.text);
         if(playerPartner){
           messages.append('room',id,sender,partner,text);
+        }else if(state.billing==='host'&&seat!==0){
+          // Host billing: the host's browser answers with its own key, so the
+          // non-host player chats at the host's expense without seeing the key.
+          const limit=state.aiLimit??12;
+          const used=db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(id).n;
+          if(used>=limit)throw fail(409,'Лимит ИИ хозяина исчерпан.');
+          cleanChats(id);
+          if([...pendingChats.values()].filter(entry=>entry.room===id).length>=8)
+            throw fail(429,'Хозяин ещё не ответил на предыдущие сообщения.');
+          messages.append('room',id,sender,partner,text);
+          const request={id:randomUUID(),kind:'chat',revision:row.revision,sender,partner,text,
+            transcript:messages.list('room',id,sender,partner).map(entry=>({sender:entry.sender,text:entry.text})),
+            game:chatGame(state,seat)};
+          const entry={room:id,request,at:Date.now(),last:0};
+          pendingChats.set(request.id,entry);
+          emitChat(entry,true);
         }else{
           let cfg=null;
           if(body.provider!==undefined)cfg=providerConfig(body.provider);
@@ -453,9 +508,12 @@ export function roomService(db, catalog, accounts,messages,events=null) {
           const usedNow=db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(id).n;
           if(usedNow>=limit)throw fail(409,'Лимит ИИ хозяина исчерпан.');
           db.prepare('INSERT OR REPLACE INTO room_ai(room,revision,created,completed) VALUES(?,?,?,1)').run(id,row.revision,order.created);
-          applyOrder(row,state,order.seat,batchOrders.map(item=>item.text).join('\n'),body.action);
+          // Delete the batch before applying it so the round-completion check
+          // sees only orders that are still waiting. A throw rolls the
+          // transaction back and keeps the order queued.
           if(singleId)db.prepare('DELETE FROM room_orders WHERE id=?').run(singleId);
           else db.prepare('DELETE FROM room_orders WHERE room=? AND batch=?').run(id,batchId);
+          applyOrder(row,state,order.seat,batchOrders.map(item=>item.text).join('\n'),body.action);
         });
       }catch(err){
         abortBatch(id,batchId);
@@ -466,7 +524,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       return {ok:true};
     }
     if (method!=='POST') throw fail(405,'Метод не поддерживается.');
-    if (row.revision!==body.revision) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
+    if (operation!=='chat-ai' && row.revision!==body.revision) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
     const state=JSON.parse(row.state);
     if (operation==='start') {
       if (seat!==0) throw fail(403,'Игру начинает создатель комнаты.');
@@ -523,6 +581,26 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       update(row,state,seat);
       processBatch(id);
       return view(byId(id),seat);
+    }
+    if (operation==='chat-ai') {
+      if (method!=='POST') throw fail(405,'Метод не поддерживается.');
+      if (seat!==0) throw fail(403,'Ответ за ИИ-державу отправляет хозяин комнаты.');
+      cleanChats(id);
+      const request=typeof body.request==='string'?body.request:'';
+      const entry=pendingChats.get(request);
+      if(!entry||entry.room!==id)throw fail(409,'Этот запрос уже обработан или устарел.');
+      pendingChats.delete(request);
+      if(typeof body.error==='string'&&body.error.trim()){
+        events?.emit('chat',id);
+        return {ok:true};
+      }
+      const reply=typeof body.reply==='string'?body.reply.trim().slice(0,2000):'';
+      if(!reply)throw fail(400,'Пустой ответ ИИ.');
+      messages.append('room',id,entry.request.partner,entry.request.sender,reply);
+      db.prepare('INSERT OR REPLACE INTO room_ai(room,revision,created,completed) VALUES(?,?,?,1)')
+        .run(id,-Date.now()*1000-randomInt(0,1000),Date.now());
+      events?.emit('chat',id);
+      return {ok:true};
     }
     if (operation!=='turns') throw fail(404,'Маршрут не найден.');
     if (state.phase!=='playing') throw fail(409,'Игра ещё не началась.');
