@@ -35,7 +35,8 @@ export function accountService(db,folder,captcha=captchaService(db)){
     CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,account TEXT,expires INTEGER);
     CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
     CREATE TABLE IF NOT EXISTS auth_limits(scope TEXT PRIMARY KEY,n INTEGER,expires INTEGER);
-    CREATE TABLE IF NOT EXISTS vaults(account TEXT PRIMARY KEY,envelope TEXT NOT NULL,updated INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS vaults(account TEXT PRIMARY KEY,envelope TEXT NOT NULL,updated INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS account_keys(account TEXT PRIMARY KEY,public TEXT NOT NULL,updated INTEGER NOT NULL);`);
   // Серверная копия ключа больше не используется: удаляем старые колонки и файл.
   const columns=db.prepare('PRAGMA table_info(accounts)').all().map(column=>column.name);
   let migrated=false;
@@ -88,6 +89,21 @@ export function accountService(db,folder,captcha=captchaService(db)){
     }
     throw fail(401,'Требуется вход в аккаунт.');
   }
+  function publicKey(id){
+    return db.prepare('SELECT public FROM account_keys WHERE account=?').get(id)?.public||null;
+  }
+  function setPublicKey(id,value){
+    if(value===null){
+      db.prepare('DELETE FROM account_keys WHERE account=?').run(id);
+      return null;
+    }
+    if(typeof value!=='string'||!/^[A-Za-z0-9_-]{86,88}$/.test(value))throw fail(400,'Некорректный публичный ключ.');
+    const bytes=Buffer.from(value,'base64url');
+    if(bytes.length!==65||bytes[0]!==4)throw fail(400,'Некорректный публичный ключ.');
+    db.prepare('INSERT INTO account_keys VALUES(?,?,?) ON CONFLICT(account) DO UPDATE SET public=excluded.public,updated=excluded.updated')
+      .run(id,value,Date.now());
+    return value;
+  }
   function update(id,body){
     const row=user(id),settings=JSON.parse(row.settings);
     if(body.theme!==undefined){
@@ -111,10 +127,14 @@ export function accountService(db,folder,captcha=captchaService(db)){
     },
     setVault(id,value){
       const envelope=vaultEnvelope(value);
-      if(envelope===null)db.prepare('DELETE FROM vaults WHERE account=?').run(id);
-      else db.prepare('INSERT INTO vaults VALUES(?,?,?) ON CONFLICT(account) DO UPDATE SET envelope=excluded.envelope,updated=excluded.updated')
+      if(envelope===null){
+        db.prepare('DELETE FROM vaults WHERE account=?').run(id);
+        db.prepare('DELETE FROM account_keys WHERE account=?').run(id);
+      }else db.prepare('INSERT INTO vaults VALUES(?,?,?) ON CONFLICT(account) DO UPDATE SET envelope=excluded.envelope,updated=excluded.updated')
         .run(id,JSON.stringify(envelope),Date.now());
       return envelope;
-    }
+    },
+    publicKey,
+    setPublicKey
   };
 }

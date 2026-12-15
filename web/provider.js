@@ -2,6 +2,7 @@ import {buildPayload} from './shared/provider.js';
 import {pick} from './shared/orders.js';
 import {relayRequest,account,accountOrder,accountOrders,accountChat,readVault,writeVault} from './store.js';
 import {unlocked,lock,createEnvelope,openEnvelope,reseal} from './vault.js';
+import {ensureKeys} from './keys.js';
 
 const storage='freehistoria.provider.v1';
 const ready=cfg=>cfg&&typeof cfg.model==='string'&&cfg.model.trim()?cfg:null;
@@ -23,8 +24,8 @@ function unlock(panel,envelope,reload,refresh){
     const password=form.elements.password.value;
     try{
       let next=envelope;
-      if(envelope){await openEnvelope(account.id,envelope,password);refresh();}
-      else{next=await createEnvelope(account.id,password,{});await writeVault(next);}
+      if(envelope){await openEnvelope(account.id,envelope,password);await ensureKeys();refresh();}
+      else{next=await createEnvelope(account.id,password,{});await writeVault(next);await ensureKeys();}
       reload();
     }catch(err){
       if(!envelope)lock();
@@ -69,8 +70,12 @@ function form(panel,cfg,after){
   };
   panel.querySelector('#forget-key').onclick=async()=>{
     try{
-      if(account){await writeVault(null);lock();}
-      else sessionStorage.removeItem(storage);
+      if(account){
+        // Удаляем только ключ провайдера: ключ шифрования и ключи комнат
+        // нельзя потерять, иначе сохранённые данные станут нечитаемыми.
+        const {provider:ignored,...rest}=unlocked()||{};
+        await writeVault(await reseal(rest));
+      }else sessionStorage.removeItem(storage);
       after();
     }catch(err){box.querySelector('.error').textContent=err.message;}
   };
@@ -84,7 +89,7 @@ function form(panel,cfg,after){
       buildPayload(input,'Проверка формата');
       if(!account)sessionStorage.setItem(storage,JSON.stringify(input));
       else{
-        await writeVault(await reseal({provider:input}));
+        await writeVault(await reseal({...unlocked(),provider:input}));
       }
       after();
     }catch(err){error.textContent=err.message;}

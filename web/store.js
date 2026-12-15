@@ -1,6 +1,6 @@
 import {messageText} from './shared/diplomacy.js';
 import { newGame, playTurn } from './shared/game.js';
-import {lock as lockVault,restore as restoreVault} from './vault.js';
+import {lock as lockVault,restore as restoreVault,unlocked} from './vault.js';
 
 const prefix = 'freehistoria.v1.';
 export let account=null;
@@ -58,6 +58,8 @@ export function accountChat(game,partner,text,transcript,provider){
 }
 export async function readVault(){return (await request('/vault',undefined,'me')).envelope;}
 export async function writeVault(envelope){return (await request('/vault',{envelope},'me')).envelope;}
+export async function readPublicKey(){return (await request('/key',undefined,'me')).publicKey;}
+export async function writePublicKey(publicKey){return (await request('/key',{publicKey},'me')).publicKey;}
 let endpoint = '';
 export let freeOrders = false;
 export const apiUrl = () => endpoint;
@@ -90,13 +92,14 @@ export async function configure(url) {
 function token() {
   return localStorage.getItem(sessionKey()) || '';
 }
-async function request(path, body, resource='campaigns', method) {
+async function request(path, body, resource='campaigns', method, key) {
   const session=token();
+  const content=key!==undefined?key:(resource==='campaigns'?unlocked()?.content||'':'');
   let response;
   try {
     response = await fetch(endpoint + '/v1/' + resource + path, {
       method: method || (body ? 'POST' : 'GET'), signal: AbortSignal.timeout(['order','skip'].includes(body?.action)||path.includes('/chat')||path==='/order'||resource==='provider'?130000:10000),
-      headers: {...(session?{Authorization:'Bearer '+session}:{}), ...(body ? {'Content-Type':'application/json'} : {})},
+      headers: {...(session?{Authorization:'Bearer '+session}:{}), ...(body ? {'Content-Type':'application/json'} : {}), ...(content?{'X-Content-Key':content}:{})},
       body: body ? JSON.stringify(body) : undefined
     });
   } catch { throw Error('Не удалось связаться с API. Проверьте подключение в настройках.'); }
@@ -133,10 +136,12 @@ export async function nextTurn(id, order, catalog) {
   return navigator.locks.request(localPrefix()+id, async () => save(playTurn(await readGame(id), order, catalog)));
 }
 
-export function roomRequest(path='',body,method) {
+export function roomRequest(path='',body,method,key) {
   if (!endpoint) throw Error('Подключите общий сервер в настройках.');
   if (!account) throw Error('Войдите в аккаунт, чтобы играть на общем сервере.');
-  return request(path,body,'rooms',method);
+  const id=/^\/([^/?]+)/.exec(path)?.[1];
+  const content=key!==undefined?key:(id?unlocked()?.rooms?.[decodeURIComponent(id)]||'':'');
+  return request(path,body,'rooms',method,content);
 }
 
 export function authToken(){return token();}

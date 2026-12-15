@@ -10,6 +10,10 @@ import {provider,resolvePersonalOrder,resolvePersonalOrders,resolvePersonalChat}
 import {drawMap} from './map.js';
 import {dossier} from './dossier.js';
 import {newsPanel} from './news.js';
+import {generateContentKey} from './shared/content.js';
+import {ensureKeys,localRoomKey,rememberRoomKey} from './keys.js';
+import {ensureRoomKey,adoptRoomKey} from './room-crypto.js';
+import {unlocked} from './vault.js';
 
 export function multiplayer({main,catalog,esc,settings,openAccount,notify,current}) {
   const $=id=>document.getElementById(id);
@@ -97,7 +101,11 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const body={id:creationId,title:f.title.value,briefing:f.briefing.value,difficulty:f.difficulty.value,objective:f.objective.value,name:f.name.value,year:f.year.valueAsNumber,nation:f.nation.value,
         interval:f.interval.value,visibility:f.visibility.value,capacity:f.capacity.valueAsNumber,billing:f.billing.value};
       if(f.billing.value==='host')body.aiLimit=f.aiLimit.valueAsNumber;
-      navigate(await roomRequest('',body));
+      await ensureKeys().catch(()=>null);
+      const roomKey=unlocked()?generateContentKey():'';
+      const created=await roomRequest('',body,undefined,roomKey);
+      if(roomKey)await rememberRoomKey(created.id,roomKey);
+      navigate(created);
     });
     const join=$('join-form'), f=join.elements;
     if(account)f.name.value=account.username;
@@ -133,6 +141,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
     onSubmit('join-form',async f=>{
       const code=f.invite.value.trim();
       if(!$('join-fields').hidden){
+        await ensureKeys().catch(()=>null);
         navigate(await roomRequest('/join',{invite:code,name:f.name.value,nation:f.nation.value}));return;
       }
       const target=await roomRequest('/preview',{invite:code});
@@ -173,19 +182,40 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
   }
   async function room(id){
     if(!apiUrl()){connectMessage();return;}
+    await ensureKeys().catch(()=>null);
+    await ensureRoomKey(id);
     let state;
     try{state=await roomRequest('/'+id);}
     catch(err){
       if(err?.status===404){notify?.('Комната не найдена или удалена.');location.hash='multi';return;}
-      throw err;
+      if(err?.status!==423)throw err;
+      let mine;
+      try{mine=(await roomRequest()).find(row=>row.id===id);}catch{/* нет списка комнат */}
+      if(mine?.seat===0&&unlocked()){
+        // Хозяин мог потерять локальную копию ключа: пробуем создать её заново.
+        try{await adoptRoomKey(id);state=await roomRequest('/'+id);}
+        catch(inner){if(![423,404].includes(inner?.status))throw inner;}
+      }
+      if(!state){
+        main.innerHTML='<div class="heading"><h1>Комната зашифрована</h1></div><section class="panel"><p class="hint">Этот браузер ещё не получил ключ комнаты. Откройте «ИИ-провайдер», разблокируйте хранилище паролем аккаунта и повторите. Если комната только что создана, подождите хозяина: ключ выдаётся, пока он в сети.</p><button class="primary" id="room-retry">Повторить</button></section>';
+        $('room-retry').onclick=()=>window.dispatchEvent(new HashChangeEvent('hashchange'));
+        return;
+      }
     }
-    let busy=false,openNews=false;
+    if(state.seat===0&&!localRoomKey(id)&&unlocked()){
+      try{await adoptRoomKey(id);state=await roomRequest('/'+id);}catch{/* останемся на шифротексте, если сервер недоступен */}
+    }
+    let busy=false,openNews=false,socket=null;
     if(!current())return;
+    function syncKey(){
+      if(localRoomKey(id))return;
+      ensureRoomKey(id).then(key=>{if(key&&current())socket?.refresh();}).catch(()=>{});
+    }
     function adopt(next,{news=false}={}){
       if(!current()||!next?.players||next.revision<state.revision)return;
       const changed=JSON.stringify(next.news||[])!==JSON.stringify(state.news||[]);
       if(changed||(news&&next.round>state.round)||(state.skipping&&!next.skipping&&next.round>state.round))openNews=true;
-      state=next;paint();
+      state=next;syncKey();paint();
     }
     async function send(op,body={},wantsNews=null){
       busy=true;
@@ -196,6 +226,11 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       }finally{busy=false;}
     }
     let refreshChat;
+    function cryptoNotice(){
+      return localRoomKey(id)
+        ? '<p class="hint">Шифрование включено: переписка, приказы и летопись комнаты хранятся на сервере только шифротекстом.</p>'
+        : '<p class="hint">Шифрование не включено. Разблокируйте ключ в «ИИ-провайдер», чтобы сервер хранил переписку и приказы только шифротекстом.</p>';
+    }
     function hostAiNotice(){
       if(state.billing!=='host')return '';
       const personal=state.seat===0&&Boolean(provider());
@@ -263,6 +298,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
         $('room-status').before(Object.assign(document.createElement('p'),{textContent:policy}));
         const keyNotice=hostAiNotice();
         if(keyNotice)$('room-status').insertAdjacentHTML('beforebegin',keyNotice);
+        $('room-status').insertAdjacentHTML('beforebegin',cryptoNotice());
         const needPlayer=state.players.length<2;
         const startHint=needPlayer?'Для старта нужен второй игрок. Отправьте ссылку другу: он должен войти под своим аккаунтом. Если открыть ссылку в этом же браузере под вашим аккаунтом, вы попадёте в ту же комнату, а не займёте второе место.':state.billing==='host'?'Можно начинать. Игроки пишут приказы, а хозяин запускает «Пропустить время». Ключ в комнате не хранится.':'Второй игрок подключён — можно начинать.';
         main.insertAdjacentHTML('beforeend','<section class="panel log"><h2>Приглашение</h2><label>Код комнаты<input readonly value="'+esc(state.invite)+'"></label><label>Ссылка для игроков на этом сервере<input id="invite-link" readonly></label><small>Сервер: '+esc(apiUrl())+'</small><p class="hint">После старта состав участников фиксируется.</p>'+
@@ -312,7 +348,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
         :me.pendingNation?'<p><b>Вашу державу аннексировали</b> · выберите новую страну или покиньте игру</p>'
         :host?'<p><b>'+(state.skipping?'Пропуск времени':turn?'Ваш ход':active?'Ход '+esc(active.name):'Ожидание выбора державы')+'</b>'+(state.skipping?'':' · приказы можно писать заранее')+'</p>'
         :'<p><b>'+(state.skipping?'Пропуск времени':turn?'Ваш ход':'Ожидание хода')+'</b>'+(state.skipping?'':' · '+activeName)+'</p>';
-      const controls=goal+'<p>'+policy+'</p>'+hostAiNotice()+aiStatus()+orderHint+statusLine+
+      const controls=goal+'<p>'+policy+'</p>'+cryptoNotice()+hostAiNotice()+aiStatus()+orderHint+statusLine+
         turnControls+
         '<details class="seats"><summary>Участники · '+state.players.length+'</summary><ul>'+state.players.map(p=>'<li>'+esc(p.name)+' · '+esc(nationName(p.nation))+seatNote(p)+'</li>').join('')+'</ul></details><p id="room-status" role="status"></p>';
       main.innerHTML=board({name:esc(nationName(me.nation)),date:dateLabel(state.date,state.year),summary:(state.title?esc(state.title)+' · ':'')+'Раунд '+(state.round+1),turn:controls,stats,news,room:true});
@@ -386,12 +422,13 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
     }
     paint();
     let socketUp=false;
-    const socket=roomSocket({
+    socket=roomSocket({
       room:id,
       active:current,
       ready:()=>state.seat===0&&Boolean(provider()),
       onState(next){
         if(!current()||!next?.players||next.revision<state.revision)return;
+        syncKey();
         if(next.revision===state.revision&&next.hostOnline===state.hostOnline&&next.aiUsed===state.aiUsed&&next.aiSent===state.aiSent&&next.aiQueued===state.aiQueued&&next.skipping===state.skipping&&next.aiMine===state.aiMine)return;
         adopt(next);
       },
@@ -423,6 +460,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
     addEventListener('beforeunload',stopSocket,{once:true});
     async function poll(){
       if(!current()){socket.close();return;}
+      syncKey();
       try{
         if(!busy&&!socketUp){
           const next=await roomRequest('/'+id+'?since='+state.revision);

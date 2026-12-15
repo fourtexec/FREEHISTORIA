@@ -1,4 +1,5 @@
 import {apiUrl,authToken} from './store.js';
+import {unlocked} from './vault.js';
 
 function socketUrl(){
   const endpoint=apiUrl();
@@ -13,12 +14,14 @@ function socketUrl(){
 export function roomSocket({room,onState,onChat,onAI,onStatus,onDeleted,active=()=>true,ready=()=>false}){
   let socket=null,timer=null,watchdog=null,retry=0,closed=false,fatal=false;
   const isReady=()=>{try{return Boolean(ready());}catch{return false;}};
-  let lastReady=isReady();
+  const key=()=>unlocked()?.rooms?.[room]||'';
+  let lastReady=isReady(),lastKey=key();
   const status=(state,detail)=>onStatus?.(state,detail);
+  const subscription=()=>({type:'subscribe',room,token:authToken(),ready:isReady(),...(key()?{contentKey:key()}:{})});
 
   function refresh(){
     if(socket?.readyState!==1)return;
-    try{socket.send(JSON.stringify({type:'subscribe',room,token:authToken(),ready:isReady()}));}catch{/* переподключится */}
+    try{socket.send(JSON.stringify(subscription()));}catch{/* переподключится */}
   }
 
   function schedule(){
@@ -42,7 +45,7 @@ export function roomSocket({room,onState,onChat,onAI,onStatus,onDeleted,active=(
       if(current!==socket||closed)return;
       if(!active()){current.close();return;}
       retry=0;
-      try{current.send(JSON.stringify({type:'subscribe',room,token:authToken(),ready:isReady()}));}
+      try{current.send(JSON.stringify(subscription()));}
       catch{current.close();return;}
       status('online');
     };
@@ -82,9 +85,9 @@ export function roomSocket({room,onState,onChat,onAI,onStatus,onDeleted,active=(
   watchdog=setInterval(()=>{
     if(closed){clearInterval(watchdog);watchdog=null;return;}
     if(!active()){close();return;}
-    const nextReady=isReady();
-    if(nextReady!==lastReady){
-      lastReady=nextReady;
+    const nextReady=isReady(),nextKey=key();
+    if(nextReady!==lastReady||nextKey!==lastKey){
+      lastReady=nextReady;lastKey=nextKey;
       refresh();
     }
   },500);

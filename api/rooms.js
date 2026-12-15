@@ -7,6 +7,8 @@ import { newGame, playTurn, normalizeAction, annexTarget, nationName } from '../
 import { gameDateYear } from '../shared/vendor/gameDates.js';
 import {matchFilter} from './accounts.js';
 import { envoyReply, interpretOrder } from './advisor.js';
+import {wrapRoomKey} from './room-keys.js';
+import {decryptState,decryptText,encryptState,encryptText,isKey,stateHasCiphertext} from './content.js';
 
 const fail = (code, message) => Object.assign(new Error(message), {status: code});
 const requireName = value => {
@@ -25,6 +27,9 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     CREATE TABLE IF NOT EXISTS room_orders(
       id TEXT PRIMARY KEY, room TEXT NOT NULL, round INTEGER NOT NULL, seat INTEGER NOT NULL,
       text TEXT NOT NULL, created INTEGER NOT NULL, batch TEXT);
+    CREATE TABLE IF NOT EXISTS room_keys(
+      room TEXT NOT NULL, account TEXT NOT NULL, wrapped TEXT NOT NULL, updated INTEGER NOT NULL,
+      PRIMARY KEY(room,account));
     CREATE INDEX IF NOT EXISTS my_rooms ON room_players(owner);`);
   let orderColumns=db.prepare('PRAGMA table_info(room_orders)').all().map(column=>column.name);
   if(orderColumns.length&&!orderColumns.includes('round')){
@@ -77,6 +82,81 @@ export function roomService(db, catalog, accounts,messages,events=null) {
   const presence=new Map();
   const pendingBatches=new Map();
   const pendingChats=new Map();
+  // Ключ комнаты живёт только в памяти процесса. В SQLite попадают лишь
+  // копии, завёрнутые в ECDH-ключи участников, и шифротекст.
+  const roomKeys=new Map();
+  const granted=new Map();
+  const keyFor=room=>roomKeys.get(room)||'';
+  const keyedRoom=room=>Boolean(db.prepare('SELECT 1 FROM room_keys WHERE room=? LIMIT 1').get(room));
+  function rememberKey(room,key){
+    if(isKey(key))roomKeys.set(room,key);
+  }
+  function grantKey(room,key){
+    if(!isKey(key))return;
+    const members=db.prepare(`SELECT p.owner,k.public,k.updated FROM room_players p
+      LEFT JOIN account_keys k ON k.account=p.owner WHERE p.room=?`).all(room);
+    const signature=key+'|'+members.map(m=>m.owner+':'+(m.public||'')+':'+(m.updated||0)).join(',');
+    if(granted.get(room)===signature)return;
+    for(const member of members){
+      if(!member.public)continue;
+      try{
+        const wrapped=wrapRoomKey(key,member.public);
+        db.prepare(`INSERT INTO room_keys VALUES(?,?,?,?) ON CONFLICT(room,account)
+          DO UPDATE SET wrapped=excluded.wrapped,updated=excluded.updated`)
+          .run(room,member.owner,wrapped,Date.now());
+      }catch(err){console.error('Не удалось выдать ключ комнаты:',err.message);}
+    }
+    granted.set(room,signature);
+  }
+  // Проверяем, что присланный ключ действительно открывает уже сохранённый
+  // шифротекст. Иначе любой участник мог бы прислать случайный ключ и
+  // заставить сервер расшифровывать данные чужим ключом.
+  function keyWorks(room,key){
+    const row=byId(room);
+    if(row){
+      let state;
+      try{state=JSON.parse(row.state);}catch{state=null;}
+      if(state&&stateHasCiphertext(state)){
+        try{decryptState(state,key);return true;}catch{return false;}
+      }
+    }
+    const sample=db.prepare(`SELECT text FROM messages WHERE scope='room' AND game=? AND text LIKE 'fh1:%' LIMIT 1`).get(room)?.text
+      ||db.prepare(`SELECT text FROM room_orders WHERE room=? AND text LIKE 'fh1:%' LIMIT 1`).get(room)?.text;
+    if(!sample)return true;
+    try{decryptText(key,sample);return true;}catch{return false;}
+  }
+  function applyKey(room,key,owner){
+    if(!isKey(key))return false;
+    if(owner!==undefined&&seatOf(room,owner)===undefined)return false;
+    const known=keyFor(room);
+    if(known&&known!==key)return false;
+    // Новый ключ для ещё не зашифрованной комнаты вправе ввести только хозяин.
+    if(!known&&!keyedRoom(room)&&owner!==undefined&&seatOf(room,owner)!==0)return false;
+    if(!keyWorks(room,key))return false;
+    rememberKey(room,key);
+    grantKey(room,key);
+    return true;
+  }
+  function readState(row){
+    const state=JSON.parse(row.state);
+    return decryptState(state,keyFor(row.id));
+  }
+  // Переносит накопленный открытый текст комнаты под её ключ: состояние,
+  // переписку и очередь приказов. Вызывается, когда хозяин впервые включает
+  // шифрование в уже существующей комнате со старыми записями.
+  function sealRoom(room,key){
+    const row=byId(room);
+    // Без хотя бы одной завёрнутой копии ключ после перезапуска не восстановить,
+    // поэтому не шифруем данные, пока ключ некуда сохранить.
+    if(!row||!keyedRoom(room))return;
+    const stored=encryptState(structuredClone(readState(row)),key);
+    db.prepare('UPDATE rooms SET state=?, revision=revision+1 WHERE id=? AND revision=?')
+      .run(JSON.stringify(stored),room,row.revision);
+    for(const item of db.prepare(`SELECT id,text FROM messages WHERE scope='room' AND game=?`).all(room))
+      db.prepare('UPDATE messages SET text=? WHERE id=?').run(encryptText(key,item.text),item.id);
+    for(const item of db.prepare('SELECT id,text FROM room_orders WHERE room=?').all(room))
+      db.prepare('UPDATE room_orders SET text=? WHERE id=?').run(encryptText(key,item.text),item.id);
+  }
   function cleanChats(room){
     const cutoff=Date.now()-130000;
     for(const [id,entry] of pendingChats)if(entry.room===room&&entry.at<cutoff)pendingChats.delete(id);
@@ -140,7 +220,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     };
   }
   function view(row, seat) {
-    const state=JSON.parse(row.state);
+    const state=readState(row);
     delete state.providerVersion;
     delete state.provider;
     delete state.sponsor;
@@ -152,19 +232,25 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       skipping, hostOnline:state.billing==='host'&&hostOnline(row.id),
       id: row.id, revision: row.revision, seat, invite: row.invite};
   }
-  function update(row, state, seat) {
+  function update(row, state, seat, {raw=false}={}) {
     delete state.providerVersion;
     delete state.provider;
     delete state.sponsor;
     delete state.sponsorReady;
+    const key=keyFor(row.id);
+    if(!key&&keyedRoom(row.id)&&!raw)throw fail(423,'Разблокируйте ключ комнаты, чтобы сохранить ход.');
+    const seal=Boolean(key)&&keyedRoom(row.id);
+    const stored=seal?encryptState(structuredClone(state),key):state;
     const changes = db.prepare('UPDATE rooms SET state=?, revision=revision+1 WHERE id=? AND revision=?')
-      .run(JSON.stringify(state), row.id, row.revision).changes;
+      .run(JSON.stringify(stored), row.id, row.revision).changes;
     if (!changes) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
     const round=Number.isInteger(state.round)?state.round:0;
     // Keep orders of the current round: they may still be waiting for the
     // host's AI reply. Only older rounds are stale.
     db.prepare('DELETE FROM room_orders WHERE room=? AND round<?').run(row.id,round);
-    const next=view(byId(row.id), seat);
+    // raw: у вызывающего ещё нет ключа, поэтому состояние не расшифровываем,
+    // а лишь добавляем участника к уже зашифрованным полям.
+    const next=raw?{id:row.id,seat,revision:row.revision+1,joined:true}:view(byId(row.id), seat);
     events?.emit('room', row.id);
     return next;
   }
@@ -295,7 +381,9 @@ export function roomService(db, catalog, accounts,messages,events=null) {
   function processBatch(room){
     const row=byId(room);
     if(!row)return;
-    const state=JSON.parse(row.state);
+    let state;
+    try{state=readState(row);}
+    catch{return;}
     if(state.billing!=='host'||state.phase!=='playing'||!state.batch||!hostOnline(room))return;
     if(state.active<0||!activePlayer(state,state.active))return;
     if(state.batch.round!==state.round){
@@ -315,9 +403,12 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       .run(batchId,room,state.round,state.active);
     const pending=pendingBatches.get(batchId);
     if(pending&&Date.now()-pending.at<130000)return;
+    let texts;
+    try{texts=orders.map(order=>decryptText(keyFor(room),order.text));}
+    catch{return;}
     pendingBatches.set(batchId,{room,at:Date.now()});
     events?.emit('ai',{room,request:{id:batchId,round:state.round,revision:row.revision,seat:state.active,
-      orders:orders.map(order=>order.text),game:{...positionFor(row,state,state.active),history:[]}}});
+      orders:texts,game:{...positionFor(row,state,state.active),history:[]}}});
   }
   function abortBatch(room,batchId){
     pendingBatches.delete(batchId);
@@ -325,7 +416,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     const fresh=byId(room);
     if(!fresh){events?.emit('room',room);return;}
     try{
-      const state=JSON.parse(fresh.state);
+      const state=readState(fresh);
       state.batch=null;
       update(fresh,state,0);
     }catch{events?.emit('room',room);}
@@ -341,17 +432,24 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       AND year BETWEEN ? AND ? AND (?='any' OR billing=?) AND capacity-players>=?
       ORDER BY ${random?'random()':'r.rowid DESC'} LIMIT ${random?1:60}`).all(owner,f.minYear||-999999,f.maxYear||999999,f.billing,f.billing,f.seats);
   }
-  function join(row,state,owner,body){
+  function join(row,state,owner,body,key){
     if(state.requiresAccount||state.visibility==='public'||state.billing==='host')requireAccount(owner);
     const existing=seatOf(row.id,owner);
     if(existing!==undefined)return view(row,existing);
     if(state.phase!=='lobby'||state.players.length>=(state.capacity??Infinity))throw fail(409,'Подбор завершён или места заняты.');
+    const keyed=keyedRoom(row.id);
+    // Гость может войти и без ключа: сервер выдаст ему завёрнутую копию, а
+    // состояние комнаты он получит уже после разблокировки сейфа.
+    if(keyed&&key&&!applyKey(row.id,key))
+      throw fail(423,'Ключ комнаты не подходит. Разблокируйте сейф под этим аккаунтом.');
     const seat=state.players.length;
     addPlayer(state,body);
     db.prepare('INSERT INTO room_players VALUES (?,?,?)').run(row.id,owner,seat);
-    return update(row,state,seat);
+    if(key)applyKey(row.id,key,owner);
+    return update(row,state,seat,{raw:keyed&&!key});
   }
-  async function rooms({id, operation, method, owner, body, since, params}) {
+  async function rooms({id, operation, method, owner, body, since, params, key}) {
+    if(key&&!isKey(key))throw fail(400,'Некорректный ключ комнаты.');
     if(id==='discover' && !operation && method==='GET')return available(owner,Object.fromEntries(params));
     if(id==='match' && !operation && method==='POST')return transaction(()=>{
       requireAccount(owner);
@@ -363,7 +461,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       const row=byId(target.id),state=JSON.parse(row.state);
       const nations=gameWorld(state,catalog).nations.filter(n=>!state.players.some(p=>p.nation===n));
       if(!nations.length)throw fail(409,'Свободных держав нет.');
-      const result=join(row,state,owner,{name:accounts.profile(owner).username,nation:nations[randomInt(nations.length)]});
+      const result=join(row,state,owner,{name:accounts.profile(owner).username,nation:nations[randomInt(nations.length)]},key);
       db.prepare('INSERT INTO match_requests VALUES(?,?,?)').run(owner,body.requestId,row.id);
       return result;
     });
@@ -380,6 +478,8 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       const existing=byId(id);
       if(existing){
         if(seatOf(id,owner)!==0)throw fail(409,'Идентификатор занят.');
+        if(key&&!applyKey(id,key,owner))
+          throw fail(423,'Ключ комнаты не подходит. Разблокируйте сейф под этим аккаунтом.');
         return view(existing,0);
       }
       const game = newGame(body,catalog);
@@ -397,6 +497,8 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       const invite=randomBytes(9).toString('hex');
       db.prepare('INSERT INTO rooms VALUES (?,?,0,?)').run(id,invite,JSON.stringify(state));
       db.prepare('INSERT INTO room_players VALUES (?,?,0)').run(id,owner);
+      applyKey(id,key);
+      if(key)sealRoom(id,key);
       return view(byId(id),0);
     });
     if (['join','preview'].includes(id) && method==='POST' && !operation) return transaction(()=>{
@@ -406,7 +508,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       const state=JSON.parse(row.state), existing=seatOf(row.id,owner);
       if (id==='preview') return {requiresAccount:state.requiresAccount,id:row.id,phase:state.phase,startYear:state.startYear,mapYear:state.mapYear,mapSource:state.mapSource,
         nations:state.players.map(p=>p.nation),joined:existing!==undefined};
-      return join(row,state,owner,body);
+      return join(row,state,owner,body,key);
     });
     if (!operation && method==='DELETE') {
       const row=byId(id);
@@ -418,9 +520,12 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         db.prepare('DELETE FROM match_requests WHERE room=?').run(id);
         db.prepare('DELETE FROM room_ai WHERE room=?').run(id);
         db.prepare('DELETE FROM room_orders WHERE room=?').run(id);
+        db.prepare('DELETE FROM room_keys WHERE room=?').run(id);
         messages.remove('room',id);
       });
       presence.delete(id);
+      roomKeys.delete(id);
+      granted.delete(id);
       for(const [batch,entry] of pendingBatches)if(entry.room===id)pendingBatches.delete(batch);
       for(const [chat,entry] of pendingChats)if(entry.room===id)pendingChats.delete(chat);
       events?.emit('deleted',id);
@@ -429,9 +534,34 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     const seat=seatOf(id,owner);
     if (seat===undefined) throw fail(404,'Комната не найдена.');
     const row=byId(id);
+    if(key&&!applyKey(id,key,owner))
+      throw fail(423,'Ключ комнаты не подходит. Разблокируйте сейф под этим аккаунтом.');
+    if(!key&&operation!=='keys'&&keyedRoom(id))
+      throw fail(423,'Разблокируйте ключ комнаты, чтобы читать переписку и ходы.');
+    if(operation==='keys'){
+      if(method==='GET'){
+        const grant=db.prepare('SELECT wrapped FROM room_keys WHERE room=? AND account=?').get(id,owner);
+        if(!grant&&keyedRoom(id))events?.emit('room',id);
+        return {wrapped:grant?.wrapped||null,enabled:keyedRoom(id)};
+      }
+      if(method==='POST'){
+        if(seat!==0)throw fail(403,'Ключ комнаты может обновить только хозяин.');
+        if(!key)throw fail(423,'Разблокируйте ключ комнаты, чтобы включить шифрование.');
+        applyKey(id,key,owner);
+        sealRoom(id,key);
+        events?.emit('room',id);
+        return {ok:true};
+      }
+      throw fail(405,'Метод не поддерживается.');
+    }
     if (method==='GET' && !operation) return String(row.revision)===since ? {revision:row.revision} : view(row,seat);
     if(operation==='chat' && ['GET','POST'].includes(method)){
-      const state=JSON.parse(row.state),sender=state.players[seat].nation,partner=params.get('partner');
+      const state=readState(row),sender=state.players[seat].nation,partner=params.get('partner');
+      const chatKey=keyFor(id)||'';
+      if(keyedRoom(id)&&!chatKey)throw fail(423,'Разблокируйте ключ комнаты, чтобы прочитать переписку.');
+      const list=()=>messages.list('room',id,sender,partner)
+        .map(entry=>({...entry,text:decryptText(chatKey,entry.text)}));
+      const seal=text=>encryptText(chatKey,text);
       const playerPartner=state.players.some(p=>p.nation===partner);
       const occupied=state.players.some(p=>p.nation===partner||(p.members||[]).includes(partner));
       const aiPartner=!occupied&&gameWorld(state,catalog).nations.includes(partner);
@@ -439,7 +569,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       if(method==='POST'){
         const text=messageText(body.text);
         if(playerPartner){
-          messages.append('room',id,sender,partner,text);
+          messages.append('room',id,sender,partner,seal(text));
         }else if(state.billing==='host'&&seat!==0){
           // Host billing: the host's browser answers with its own key, so the
           // non-host player chats at the host's expense without seeing the key.
@@ -449,9 +579,9 @@ export function roomService(db, catalog, accounts,messages,events=null) {
           cleanChats(id);
           if([...pendingChats.values()].filter(entry=>entry.room===id).length>=8)
             throw fail(429,'Хозяин ещё не ответил на предыдущие сообщения.');
-          messages.append('room',id,sender,partner,text);
+          messages.append('room',id,sender,partner,seal(text));
           const request={id:randomUUID(),kind:'chat',revision:row.revision,sender,partner,text,
-            transcript:messages.list('room',id,sender,partner).map(entry=>({sender:entry.sender,text:entry.text})),
+            transcript:list().map(entry=>({sender:entry.sender,text:entry.text})),
             game:chatGame(state,seat)};
           const entry={room:id,request,at:Date.now(),last:0};
           pendingChats.set(request.id,entry);
@@ -459,12 +589,12 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         }else{
           let cfg=null;
           if(body.provider!==undefined)cfg=providerConfig(body.provider);
-          const reply=await envoyReply(chatGame(state,seat),partner,text,messages.list('room',id,sender,partner),cfg);
-          messages.append('room',id,sender,partner,text,reply);
+          const reply=await envoyReply(chatGame(state,seat),partner,text,list(),cfg);
+          messages.append('room',id,sender,partner,seal(text),seal(reply));
         }
         events?.emit('chat', id);
       }
-      return messages.list('room',id,sender,partner);
+      return list();
     }
     if(operation==='ai'){
       if(method!=='POST')throw fail(405,'Метод не поддерживается.');
@@ -488,7 +618,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         abortBatch(id,batchId);
         throw fail(409,'Очередь хода изменилась. ИИ-ответ отклонён.');
       }
-      const state=JSON.parse(row.state);
+      const state=readState(row);
       if(state.phase!=='playing'||state.round!==order.round||state.active!==order.seat){
         abortBatch(id,batchId);
         throw fail(409,'Ход уже изменился. ИИ-ответ отклонён.');
@@ -513,7 +643,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
           // transaction back and keeps the order queued.
           if(singleId)db.prepare('DELETE FROM room_orders WHERE id=?').run(singleId);
           else db.prepare('DELETE FROM room_orders WHERE room=? AND batch=?').run(id,batchId);
-          applyOrder(row,state,order.seat,batchOrders.map(item=>item.text).join('\n'),body.action);
+          applyOrder(row,state,order.seat,batchOrders.map(item=>decryptText(keyFor(id),item.text)).join('\n'),body.action);
         });
       }catch(err){
         abortBatch(id,batchId);
@@ -525,7 +655,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     }
     if (method!=='POST') throw fail(405,'Метод не поддерживается.');
     if (operation!=='chat-ai' && row.revision!==body.revision) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
-    const state=JSON.parse(row.state);
+    const state=readState(row);
     if (operation==='start') {
       if (seat!==0) throw fail(403,'Игру начинает создатель комнаты.');
       if (state.phase!=='lobby' || state.players.length<2) throw fail(409,'Для старта нужны два игрока в лобби.');
@@ -596,7 +726,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       }
       const reply=typeof body.reply==='string'?body.reply.trim().slice(0,2000):'';
       if(!reply)throw fail(400,'Пустой ответ ИИ.');
-      messages.append('room',id,entry.request.partner,entry.request.sender,reply);
+      messages.append('room',id,entry.request.partner,entry.request.sender,encryptText(keyFor(id),reply));
       db.prepare('INSERT OR REPLACE INTO room_ai(room,revision,created,completed) VALUES(?,?,?,1)')
         .run(id,-Date.now()*1000-randomInt(0,1000),Date.now());
       events?.emit('chat',id);
@@ -624,13 +754,14 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         text='Аннексировать '+(region?'регион «'+region+'»':'державу «'+target+'»')+(region&&target?' державы «'+target+'»':'')+'.';
       }
       if(state.batch)throw fail(409,'Идёт пропуск времени. Новые приказы пока не принимаются.');
+      if(keyedRoom(id)&&!keyFor(id))throw fail(423,'Разблокируйте ключ комнаты, чтобы сохранить приказ.');
       const limit=state.aiLimit??12;
       transaction(()=>{
         cleanAiCalls(id);
         const used=db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(id).n;
         if(used>=limit)throw fail(409,'Лимит ИИ хозяина исчерпан.');
         db.prepare('INSERT INTO room_orders(id,room,round,seat,text,created) VALUES(?,?,?,?,?,?)')
-          .run(randomUUID(),id,state.round,seat,text,Date.now());
+          .run(randomUUID(),id,state.round,seat,encryptText(keyFor(id),text),Date.now());
       });
       events?.emit('room',id);
       return {...view(byId(id),seat),queued:true};
@@ -646,6 +777,8 @@ export function roomService(db, catalog, accounts,messages,events=null) {
   }
   rooms.events=events;
   rooms.presence=setPresence;
+  rooms.grantKey=applyKey;
+  rooms.keyed=keyedRoom;
   rooms.snapshot=(id,owner)=>{
     const seat=seatOf(id,owner),row=byId(id);
     if(seat===undefined||!row)throw fail(404,'Комната не найдена.');

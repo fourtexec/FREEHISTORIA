@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {isKey} from '../shared/content.js';
 
 const GUID='258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE=64*1024;
@@ -59,6 +60,7 @@ export function roomSocketServer({server,rooms,accounts,origins=[]}){
     client.room=null;
     client.owner=null;
     client.ready=false;
+    client.contentKey=null;
     if(owner)rooms.presence?.(room,owner,false,ready);
   };
 
@@ -90,6 +92,11 @@ export function roomSocketServer({server,rooms,accounts,origins=[]}){
   const broadcast=(room,type)=>{
     const set=byRoom.get(room);
     if(!set)return;
+    const holder=[...set].find(client=>client.contentKey);
+    if(holder){
+      try{rooms.grantKey?.(room,holder.contentKey);}
+      catch(err){console.error('Не удалось обновить ключи комнаты:',err.message);}
+    }
     for(const client of [...set]){
       try{
         const owner=accounts.owner(client.token);
@@ -97,6 +104,9 @@ export function roomSocketServer({server,rooms,accounts,origins=[]}){
           sendJSON(client,{type:'chat',room});
           continue;
         }
+        // Клиент без ключа не должен получать расшифрованное состояние,
+        // даже если ключ комнаты уже лежит в памяти сервера.
+        if(rooms.keyed?.(room)&&!client.contentKey)continue;
         const state=rooms.snapshot(room,owner);
         sendJSON(client,{type:'state',state});
       }catch(err){
@@ -167,9 +177,19 @@ export function roomSocketServer({server,rooms,accounts,origins=[]}){
     }
     if(typeof message.room!=='string'||!message.room||message.room.length>100||typeof message.token!=='string'||!message.token)
       return closeClient(client,1008,'Нужны комната и ключ игрока.');
+    let contentKey=null;
+    if(message.contentKey!==undefined){
+      if(typeof message.contentKey!=='string'||!isKey(message.contentKey))
+        return closeClient(client,1008,'Некорректный ключ шифрования комнаты.');
+      contentKey=message.contentKey;
+    }
     let owner,state;
     try{
       owner=accounts.owner(message.token);
+      if(contentKey&&!rooms.grantKey?.(message.room,contentKey,owner))
+        throw Object.assign(Error('Ключ комнаты не подходит. Разблокируйте сейф под этим аккаунтом.'),{status:423});
+      if(!contentKey&&rooms.keyed?.(message.room))
+        throw Object.assign(Error('Разблокируйте ключ комнаты, чтобы получать обновления.'),{status:423});
       state=rooms.snapshot(message.room,owner);
     }catch(err){
       const fatal=[401,403,404].includes(err?.status);
@@ -182,6 +202,7 @@ export function roomSocketServer({server,rooms,accounts,origins=[]}){
     client.token=message.token;
     client.room=message.room;
     client.ready=message.ready===true;
+    client.contentKey=contentKey;
     clients.add(client);
     let set=byRoom.get(client.room);
     if(!set)byRoom.set(client.room,set=new Set());

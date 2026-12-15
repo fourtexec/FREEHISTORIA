@@ -17,6 +17,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { newGame, playTurn } from '../shared/game.js';
+import {decryptState,decryptText,encryptState,encryptText,requestKey} from './content.js';
 
 const catalog = JSON.parse(readFileSync(new URL('../shared/catalog.json', import.meta.url)));
 const folder = resolve(process.env.DATA_DIR || 'data');
@@ -69,7 +70,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Content-Key');
       return send(204);
     }
     const path = new URL(req.url, 'http://localhost').pathname;
@@ -83,27 +84,30 @@ const server = http.createServer(async (req, res) => {
     if(auth && req.method==='POST')return send(200,await accounts.authenticate(auth[1],await jsonBody(req),ip));
     const route = /^\/v1\/campaigns(?:\/([^/]+)(?:\/(turns|chat))?)?$/.exec(path);
     const presetRoute=/^\/v1\/presets(?:\/([^/]+)(?:\/(star))?)?$/.exec(path);
-    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat-ai|chat|ai|skip|respawn|leave))?)?$/.exec(path);
+    const roomRoute = /^\/v1\/rooms(?:\/([^/]+)(?:\/(start|turns|chat-ai|chat|ai|skip|respawn|leave|keys))?)?$/.exec(path);
     const relay = path==='/v1/provider' && req.method==='POST';
-    const me=path==='/v1/me',logout=path==='/v1/auth/logout',personalOrder=path==='/v1/me/order',personalChat=path==='/v1/me/chat',vault=path==='/v1/me/vault';
+    const me=path==='/v1/me',logout=path==='/v1/auth/logout',personalOrder=path==='/v1/me/order',personalChat=path==='/v1/me/chat',vault=path==='/v1/me/vault',accountKey=path==='/v1/me/key';
     const historyRoute=path==='/v1/history' && req.method==='GET';
     const personRoute=/^\/v1\/history\/person\/(Q[1-9]\d*)$/.exec(path);
     const person=personRoute && req.method==='GET' ? personRoute[1] : null;
-    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder && !vault && !historyRoute && !person && !personalChat) throw fail(404, 'Маршрут не найден.');
+    if (!route && !presetRoute && !roomRoute && !relay && !me && !logout && !personalOrder && !vault && !accountKey && !historyRoute && !person && !personalChat) throw fail(404, 'Маршрут не найден.');
     const token=(req.headers.authorization||'').replace(/^Bearer /,'');
     if(!req.headers.authorization?.startsWith('Bearer '))throw fail(401,'Требуется вход в аккаунт.');
     const owner=accounts.owner(token);
+    const key=requestKey(req);
     if(historyRoute)return send(200,await history(new URL(req.url,'http://localhost').searchParams));
     if(person)return send(200,await biography(person));
     if(presetRoute)return send(200,presets({id:presetRoute[1],op:presetRoute[2],method:req.method,owner,
       input:req.method==='POST'?await jsonBody(req):{},params:new URL(req.url,'http://localhost').searchParams}));
-    if(me||logout||personalOrder||personalChat||vault){
+    if(me||logout||personalOrder||personalChat||vault||accountKey){
       if(!owner.startsWith('account:'))throw fail(401,'Войдите в аккаунт.');
       if(me && req.method==='GET')return send(200,accounts.profile(owner));
       if(me && req.method==='POST')return send(200,accounts.update(owner,await jsonBody(req,32768)));
       if(logout && req.method==='POST'){accounts.logout(token);return send(200,{ok:true});}
       if(vault && req.method==='GET')return send(200,{envelope:accounts.vault(owner)});
       if(vault && req.method==='POST')return send(200,{envelope:accounts.setVault(owner,(await jsonBody(req,131072)).envelope)});
+      if(accountKey && req.method==='GET')return send(200,{publicKey:accounts.publicKey(owner)});
+      if(accountKey && req.method==='POST')return send(200,{publicKey:accounts.setPublicKey(owner,(await jsonBody(req,4096)).publicKey)});
       if(personalOrder && req.method==='POST'){
         const {game,order,orders,provider}=await jsonBody(req,1048576);
         if(Array.isArray(orders))return send(200,await providerOrders(providerConfig(provider),game,orders,catalog));
@@ -127,12 +131,18 @@ const server = http.createServer(async (req, res) => {
       return send(200, await providerRelay(await jsonBody(req,131072)));
     }
     if (roomRoute) {
-      const result = await rooms({id:roomRoute[1],operation:roomRoute[2],method:req.method,owner,
+      const result = await rooms({id:roomRoute[1],operation:roomRoute[2],method:req.method,owner,key,
         body:req.method==='POST'?await jsonBody(req,65536):{},params:new URL(req.url,'http://localhost').searchParams,since:new URL(req.url,'http://localhost').searchParams.get('since')});
       return send(200,result);
     }
     const [, id, turns] = route;
     const load = id => db.prepare('SELECT state FROM campaigns WHERE id=? AND owner=?').get(id, owner);
+    const readCampaign = id => {
+      const state=JSON.parse(load(id).state);
+      return decryptState(state,key);
+    };
+    const messageList = (game,partner) => messages.list('solo',id,game.nation,partner)
+      .map(entry=>({...entry,text:decryptText(key,entry.text)}));
     if (!id && req.method === 'GET') {
       return send(200, db.prepare(`SELECT id, json_extract(state,'$.nation') AS nation,
         json_extract(state,'$.title') AS title, json_extract(state,'$.date') AS date, updated, json_extract(state,'$.startYear') AS startYear, json_extract(state,'$.year') AS year, turn
@@ -143,8 +153,9 @@ const server = http.createServer(async (req, res) => {
       if (body.id !== undefined && (typeof body.id !== 'string' || !uuid.test(body.id))) throw fail(400, 'Некорректный идентификатор кампании.');
       const game = newGame(body, catalog, body.id);
       const existing = load(game.id);
-      if (existing) return send(200, JSON.parse(existing.state));
-      const inserted = db.prepare('INSERT OR IGNORE INTO campaigns VALUES (?,?,?,?,?)').run(game.id, owner, JSON.stringify(game), 0, Date.now());
+      if (existing) return send(200, readCampaign(game.id));
+      const stored=key?encryptState(structuredClone(game),key):game;
+      const inserted = db.prepare('INSERT OR IGNORE INTO campaigns VALUES (?,?,?,?,?)').run(game.id, owner, JSON.stringify(stored), 0, Date.now());
       if (!inserted.changes) throw fail(409, 'Идентификатор занят.');
       return send(201, game);
     }
@@ -155,31 +166,33 @@ const server = http.createServer(async (req, res) => {
         return send(200, { ok: true, id });
       }
       if (!load(id)) throw fail(404, 'Кампания не найдена.');
-      if (!turns && req.method === 'GET') return send(200, JSON.parse(load(id).state));
+      if (!turns && req.method === 'GET') return send(200, readCampaign(id));
       if(turns==='chat' && ['GET','POST'].includes(req.method)){
-        const game=JSON.parse(load(id).state);
+        const game=readCampaign(id);
         const partner=new URL(req.url,'http://localhost').searchParams.get('partner')||'';
         diplomaticPartner(game,partner,catalog);
         if(req.method==='POST'){
           const body=await jsonBody(req),text=messageText(body.text);
           let cfg=null;
           if(body.provider!==undefined)cfg=providerConfig(body.provider);
-          const messagesBefore=messages.list('solo',id,game.nation,partner);
+          const rawBefore=messages.list('solo',id,game.nation,partner);
+          const messagesBefore=rawBefore.map(entry=>({...entry,text:decryptText(key,entry.text)}));
           const reply=await envoyReply(game,partner,text,messagesBefore,cfg);
-          const latest=messages.list('solo',id,game.nation,partner);
-          if(JSON.parse(load(id).state).turn!==game.turn||latest.at(-1)?.id!==messagesBefore.at(-1)?.id)throw fail(409,'Пока делегация готовила ответ, кампания изменилась. Обновите переписку.');
-          messages.append('solo',id,game.nation,partner,text,reply);
+          const rawLatest=messages.list('solo',id,game.nation,partner);
+          if(readCampaign(id).turn!==game.turn||rawLatest.at(-1)?.id!==rawBefore.at(-1)?.id)throw fail(409,'Пока делегация готовила ответ, кампания изменилась. Обновите переписку.');
+          messages.append('solo',id,game.nation,partner,encryptText(key,text),encryptText(key,reply));
         }
-        return send(200,messages.list('solo',id,game.nation,partner));
+        return send(200,messageList(game,partner));
       }
       if (turns==='turns' && req.method === 'POST') {
         const body = await jsonBody(req,32768);
-        const state = JSON.parse(load(id).state);
+        const state = readCampaign(id);
         if (state.turn !== body.expectedTurn) throw fail(409, 'Кампания уже обновлена. Загрузите последний ход.');
         const interpreted = body.action === 'order' ? await interpretOrder(state, body, catalog) : body.action === 'skip' ? await interpretSkip(state, body, catalog) : null;
         const next = playTurn(state, interpreted ? {...body, ...interpreted} : body, catalog);
+        const stored=key?encryptState(structuredClone(next),key):next;
         const saved = db.prepare('UPDATE campaigns SET state=?, turn=?, updated=? WHERE id=? AND owner=? AND turn=?')
-          .run(JSON.stringify(next), next.turn, Date.now(), id, owner, body.expectedTurn);
+          .run(JSON.stringify(stored), next.turn, Date.now(), id, owner, body.expectedTurn);
         if (!saved.changes) throw fail(409, 'Кампания уже обновлена.');
         return send(200, next);
       }
