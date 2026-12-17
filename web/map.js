@@ -1,9 +1,21 @@
 import {gameWorld} from './shared/world.js';
 import {mapYearFor,nationName} from './shared/game.js';
+import {territoryControl} from './shared/territory.js';
 import catalog from './shared/catalog.json' with {type:'json'};
 
 const palette=['#8da46c','#ca917b','#7e9da9','#c6b072','#86aba3','#b79cb0','#be8866','#a9aa88','#899aba','#c9a6a0','#abc195','#a98d76'];
+const seatColors=['#5684b2','#936daf','#57948a','#a18f53'];
+const ownColor='#d17d57';
 const ocean='#82bbd5';
+
+function rgb(hex){
+  const value=parseInt(hex.slice(1),16);
+  return [value>>16,(value>>8)&255,value&255];
+}
+function mix(from,to,amount){
+  const left=rgb(from),right=rgb(to),share=Math.max(0,Math.min(1,amount));
+  return '#'+left.map((value,index)=>Math.round(value+(right[index]-value)*share).toString(16).padStart(2,'0')).join('');
+}
 const relief=new Image();
 relief.src=new URL('./assets/relief.webp',import.meta.url);
 let activeResize;
@@ -24,12 +36,14 @@ function labelBox(path){
 }
 export async function drawMap(canvas,game,onSelect) {
   const historical=game.mapSource==='cliopatria', board=canvas.closest('.board');
+  const world=gameWorld(game,catalog);
+  const control=territoryControl(game,world.records);
   const backgroundYear=historical?mapYearFor(game.mapYear,catalog):game.mapYear;
   const res=await fetch('./maps/'+backgroundYear+'.json');
   if(!res.ok)throw Error('Не удалось загрузить карту.');
   const list=(await res.json()).map(([n,p])=>[historical?'':n,p]);
   if(historical){
-    const records=[...gameWorld(game,catalog).records].sort((a,b)=>b.area-a.area);
+    const records=[...world.records].sort((a,b)=>b.area-a.area);
     const shards=new Map(await Promise.all([...new Set(records.map(r=>r.shard))].map(async id=>{
       const r=await fetch('./history/'+id+'.json',{cache:'force-cache'});
       if(!r.ok)throw Error('Не удалось загрузить границы Cliopatria.');
@@ -40,16 +54,21 @@ export async function drawMap(canvas,game,onSelect) {
   if(!canvas.isConnected)return;
   let layer='political',showNames=true,showRelief=true;
   const relations=new Map((game.relations||[]).map(r=>[r.nation,r.value]));
-  const annexed=new Set((game.annexedRegions||[]).map(entry=>entry.from));
+  const viewerSeat=Number.isInteger(game.seat)?game.seat:Array.isArray(game.players)?game.players.findIndex(player=>player?.nation===game.nation):0;
+  const colorForSeat=seat=>seat===viewerSeat&&viewerSeat>=0?ownColor:seatColors[((seat%seatColors.length)+seatColors.length)%seatColors.length];
   const shapes=list.map(([name,p])=>{
     const hash=Array.from(name).reduce((a,c)=>(a*31+c.charCodeAt(0))>>>0,0);
-    const seat=game.players?.findIndex(player=>player.nation===name||player.members.includes(name))??-1;
-    const own=name && (name===game.nation||game.members?.includes(name));
-    const partial=Boolean(name&&annexed.has(name)&&!own);
+    const ownerSeat=name?control.owners.get(name):undefined;
+    const partials=name?control.partials.get(name):undefined;
+    const mine=ownerSeat!==undefined&&ownerSeat===viewerSeat;
+    const base=ownerSeat!==undefined?colorForSeat(ownerSeat):name?palette[hash%palette.length]:'#dbd5be';
+    const partialColors=partials?partials.map(entry=>({color:colorForSeat(entry.seat),share:entry.share})):[];
+    // The maps only carry country outlines, so a partially annexed nation is
+    // tinted towards the annexer's colour in proportion to its annexed regions.
+    const color=partialColors.length?mix(base,partialColors[0].color,.25+.55*partialColors[0].share):base;
     const relation=relations.get(name)||25;
-    const diplomaticColor=own?'#dab16d':!name?'#dbd5be':relation>=75?'#7aa980':relation>=50?'#83abbf':'#a8adb0';
-    return {name,partial,diplomaticColor,path:new Path2D(p),box:name && (board||onSelect)?labelBox(p):null,
-      color:own?'#d17d57':seat>=0?['#5684b2','#936daf','#57948a','#a18f53'][seat%4]:name?palette[hash%palette.length]:'#dbd5be'};
+    const diplomaticColor=mine?'#dab16d':!name?'#dbd5be':relation>=75?'#7aa980':relation>=50?'#83abbf':'#a8adb0';
+    return {name,partial:Boolean(name&&ownerSeat===undefined&&partialColors.length),partialColors,diplomaticColor,path:new Path2D(p),box:name && (board||onSelect)?labelBox(p):null,color};
   });
   const labels=shapes.filter(s=>s.box?.area>0).sort((a,b)=>b.box.area-a.box.area);
   const ctx=canvas.getContext('2d');
@@ -70,8 +89,15 @@ export async function drawMap(canvas,game,onSelect) {
     if(layer==='political'){
       for(const s of shapes.filter(shape=>shape.partial)){
         ctx.save();ctx.clip(s.path,'evenodd');
-        ctx.strokeStyle='#d17d57';ctx.globalAlpha=.65;ctx.lineWidth=Math.max(.12,1.2/unit);
-        for(let x=-40;x<420;x+=3.5){ctx.beginPath();ctx.moveTo(x,-40);ctx.lineTo(x+90,230);ctx.stroke();}
+        const owners=s.partialColors.length?s.partialColors:[{color:ownColor,share:0}];
+        ctx.globalAlpha=.32;ctx.fillStyle=owners[0].color;ctx.fill(s.path);
+        ctx.globalAlpha=.7;ctx.lineWidth=Math.max(.14,1.4/unit);
+        let index=0;
+        for(let x=-40;x<420;x+=3.5){
+          ctx.strokeStyle=owners[index%owners.length].color;
+          ctx.beginPath();ctx.moveTo(x,-40);ctx.lineTo(x+90,230);ctx.stroke();
+          index++;
+        }
         ctx.restore();
       }
     }

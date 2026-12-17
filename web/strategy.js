@@ -15,7 +15,8 @@ export function bindPlan(form,key,getOrder){
     list.replaceChildren();
     orders.forEach((o,i)=>{
       const li=document.createElement('li'),remove=document.createElement('button');
-      li.textContent=actions[o.action].title+(['unite','diplomacy'].includes(o.action)?' · '+nationName(o.target):'');
+      const target=['unite','diplomacy','annex'].includes(o.action)?' · '+nationName(o.target):'';
+      li.textContent=actions[o.action].title+target+(o.region?' · '+o.region:'');
       remove.type='button';remove.textContent='×';remove.setAttribute('aria-label','Убрать решение '+(i+1));
       remove.onclick=()=>{orders.splice(i,1);render();};li.append(remove);list.append(li);
     });
@@ -27,8 +28,8 @@ export function bindPlan(form,key,getOrder){
     let order;
     try{order=getOrder();}catch(e){error.textContent=e.message;return;}
     if(['order','skip'].includes(order.action)){error.textContent='ИИ-приказ и пропуск времени отправляются отдельным ходом.';return;}
-    if(['unite','diplomacy'].includes(order.action)&&!order.target){error.textContent='Выберите державу.';return;}
-    error.textContent='';orders.push({action:order.action,target:order.target,...(order.text?{text:order.text}:{})});render();
+    if(['unite','diplomacy','annex'].includes(order.action)&&!order.target){error.textContent='Выберите державу.';return;}
+    error.textContent='';orders.push({action:order.action,target:order.target,...(order.region?{region:order.region}:{}),...(order.text?{text:order.text}:{})});render();
   };
   render();
   return {

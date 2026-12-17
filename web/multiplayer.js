@@ -221,7 +221,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       busy=true;
       try{
         const next=await roomRequest('/'+id+'/'+op,{...body,revision:state.revision});
-        const wants=wantsNews??(op==='skip'||(state.billing!=='host'&&['skip','plan','order'].includes(body.action)));
+        const wants=wantsNews??(op==='skip'||(state.billing!=='host'&&['skip','plan','order','annex'].includes(body.action)));
         if(current()&&next?.players&&next.revision>=state.revision)adopt(next,{news:wants});
       }finally{busy=false;}
     }
@@ -321,7 +321,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const orderOption=!host&&ai?'<option value="order">'+orderLabel+'</option>':'';
       const orderHint=host?'':ai?'':'<p class="hint">Свободные приказы недоступны: нет готового ИИ. Обычные действия остаются.</p>';
       const news=newsPanel(state.news,esc,'После ИИ-приказа или пропуска времени здесь появятся новости.');
-      const playable=Object.entries(actions).filter(([,a])=>!a.cheat);
+      const playable=[...Object.entries(actions).filter(([,a])=>!a.cheat),['annex',actions.annex]];
       let hostHint='';
       if(host&&!hostCanOrder&&!state.skipping){
         if(used>=limit)hostHint='Лимит ИИ хозяина исчерпан. Новые приказы недоступны.';
@@ -333,7 +333,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const hostForm=host&&hostCanOrder?'<form id="room-turn"><label>ИИ-приказ<textarea name="text" maxlength="1000" placeholder="Опишите, что должна сделать страна..."></textarea></label><p class="hint">Приказы копятся: можно отправить сколько угодно. Ничего не выполняется, пока хозяин не нажмёт «Пропустить время».</p><p class="hint">'+executor+'</p><p class="error"></p><button type="submit" class="primary">Добавить приказ</button></form>':'';
       const hostSkip=host&&state.seat===0&&!state.skipping?'<form id="room-skip"><p class="hint">Когда все написали, запустите ИИ: он выполнит накопленные приказы и пропустит время.</p><p class="error"></p><button type="submit" class="primary" '+(!hostOnline||used>=limit?'disabled':'')+'>Пропустить время</button>'+
         (!hostOnline?'<p class="hint">Нет активного подключения хозяина по WebSocket. Пропуск станет доступен после восстановления связи.</p>':used>=limit?'<p class="hint">Лимит ИИ хозяина исчерпан.</p>':'')+'</form>':'';
-      const normalForm='<form id="room-turn"><label>Решение<select name="action">'+playable.map(([v,a])=>option(v,a.title)).join('')+orderOption+'</select></label><label id="room-target">Держава<select name="target"></select></label><label id="room-order">Приказ<textarea name="text" maxlength="1000"></textarea></label><p id="room-effect" class="hint"></p>'+planControls+'<p class="error"></p><button type="submit" class="primary">Передать ход</button></form>';
+      const normalForm='<form id="room-turn"><label>Решение<select name="action">'+playable.map(([v,a])=>option(v,a.title)).join('')+orderOption+'</select></label><label id="room-target">Держава<select name="target"></select></label><label id="room-region" hidden>Регион<select name="region"><option value="">Вся держава</option></select></label><label id="room-order">Приказ<textarea name="text" maxlength="1000"></textarea></label><p id="room-effect" class="hint"></p>'+planControls+'<p class="error"></p><button type="submit" class="primary">Передать ход</button></form>';
       const respawnForm=me.pendingNation
         ? '<form id="room-respawn"><h2>Выберите новую державу</h2><p class="hint">Вашу страну аннексировали. Возьмите свободную державу этого года или покиньте игру.</p>'+
           (aiPartners.length?'<label>Держава<select name="nation">'+aiPartners.map(n=>option(n,nationName(n))).join('')+'</select></label><p class="error"></p><button type="submit" class="primary">Играть за эту державу</button>':'<p class="hint">Свободных держав не осталось.</p>')+
@@ -354,7 +354,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       main.innerHTML=board({name:esc(nationName(me.nation)),date:dateLabel(state.date,state.year),summary:(state.title?esc(state.title)+' · ':'')+'Раунд '+(state.round+1),turn:controls,stats,news,room:true});
       const show=bindBoard(main);
       if(openNews&&!state.skipping){openNews=false;show('news');}
-      const game={...me,year:state.year,mapYear:state.mapYear,mapSource:state.mapSource,players:state.players};
+      const game={...me,seat:state.seat,year:state.year,mapYear:state.mapYear,mapSource:state.mapSource,players:state.players};
       dossier($('room-dossier'),world,me.nation);
       let focus;
       const inspect=target=>{dossier($('room-dossier'),world,target);show('country');};
@@ -392,20 +392,52 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       }
       if(!turn)return;
       const f=turnForm.elements;
+      function fillAnnexTargets(){
+        const taken=new Set([me.nation,...state.players.flatMap(p=>p.members||[])]);
+        const nations=(gameWorld(state,catalog).nations||[]).filter(n=>!taken.has(n)).sort((a,b)=>nationName(a).localeCompare(nationName(b),'ru'));
+        f.target.replaceChildren();
+        for(const nation of nations)f.target.add(new Option(nationName(nation),nation));
+      }
+      function fillRegions(nation){
+        f.region.replaceChildren(new Option('Вся держава',''));
+        const taken=new Set();
+        for(const player of state.players)for(const entry of player.annexedRegions||[]){
+          if(entry&&entry.from===nation&&typeof entry.region==='string')taken.add(entry.region.toLocaleLowerCase('ru'));
+        }
+        const names=new Set();
+        for(const row of gameWorld(state,catalog).records||[]){
+          if(row.nation!==nation)continue;
+          for(const name of row.regions||[])if(name&&!taken.has(name.toLocaleLowerCase('ru')))names.add(name);
+        }
+        for(const name of [...names].sort((a,b)=>a.localeCompare(b,'ru')))f.region.add(new Option(name,name));
+        f.region.disabled=!names.size;
+      }
       const sync=()=>{
         if(!ai&&f.action.value==='order')f.action.value=playable[0][0];
-        const action=f.action.value,needs=['diplomacy','unite'].includes(action);
+        const action=f.action.value;
         if(!ai)f.text.value='';
-        $('room-target').hidden=!needs;f.target.required=needs;
-        $('room-order').hidden=action!=='order';f.text.required=!$('room-order').hidden;
-        const used=state.players.flatMap(p=>p.members);
-        if(action==='unite')used.push(...state.players.map(p=>p.nation));
-        fillCountries(f.target,state.startYear,[...used,me.nation],state);
+        const needsTarget=['diplomacy','unite','annex'].includes(action);
+        $('room-target').hidden=!needsTarget;f.target.required=needsTarget;
+        $('room-region').hidden=action!=='annex';
+        $('room-order').hidden=action!=='order';f.text.required=action==='order';
+        if(action==='annex'){
+          fillAnnexTargets();
+          fillRegions(f.target.value);
+        }else if(needsTarget){
+          f.region.disabled=true;f.region.replaceChildren(new Option('Вся держава',''));
+          const used=state.players.flatMap(p=>p.members);
+          if(action==='unite')used.push(...state.players.map(p=>p.nation));
+          fillCountries(f.target,state.startYear,[...used,me.nation],state);
+        }else{
+          f.target.replaceChildren();
+          f.region.disabled=true;f.region.replaceChildren(new Option('Вся держава',''));
+        }
         $('room-effect').textContent=actions[action]?.detail||(action==='order'?'ИИ предложит действие, которое проверит сервер.':'');
       };
+      f.target.onchange=()=>{if(f.action.value==='annex')fillRegions(f.target.value);};
       f.action.onchange=sync;sync();
       showInvitation($('room-turn'),me,esc);
-      const planner=bindPlan($('room-turn'),'fh.room.plan.'+id+'.'+state.revision,()=>({action:f.action.value,target:f.target.value,text:f.action.value==='order'?f.text.value:''}));
+      const planner=bindPlan($('room-turn'),'fh.room.plan.'+id+'.'+state.revision,()=>({action:f.action.value,target:f.target.value,...(f.action.value==='annex'&&f.region.value?{region:f.region.value}:{}),text:f.action.value==='order'?f.text.value:''}));
       onSubmit('room-turn',async f=>{
         const revision=state.revision;
         let order=planner.order();
@@ -417,7 +449,8 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
           else throw Error('Подключите ИИ-провайдера или разблокируйте ключ.');
         }
         if(!current()||revision!==state.revision)throw Error('Очередь хода изменилась.');
-        await send('turns',order,aiOrder);planner.clear();
+        const wantsNews=aiOrder||order.action==='annex'||(order.action==='plan'&&(order.orders||[]).some(item=>item?.action==='annex'));
+        await send('turns',order,wantsNews);planner.clear();
       });
     }
     paint();

@@ -40,7 +40,7 @@ export const actions = {
   invitation: {title:'Принять предложение посланника',detail:'Условия предложения указаны в сообщении посланника.'},
   unite: { title: 'Заключить унию', detail: 'Отношения от 75, казна −15. Держава войдёт в союз.' },
   wait: { title: 'Переждать', detail: 'Продвинуть время без решений и затрат.' },
-  annex: { title: 'Аннексировать территорию', detail: 'Чит: регион или целая держава переходит под вашу власть без затрат.', cheat: true }
+  annex: { title: 'Аннексировать территорию', detail: 'Регион или целая держава переходит под вашу власть без затрат. На карте она получает цвет вашей державы.', cheat: true }
 };
 const actionAliases={annexation:'annex','annex-region':'annex',annex_region:'annex',annexRegion:'annex'};
 export const normalizeAction = action => actionAliases[action] || action;

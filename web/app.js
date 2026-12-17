@@ -242,7 +242,7 @@ function cheatForm(game){
   const world=gameWorld(game,catalog),members=game.members||[];
   const targets=world.nations.filter(n=>n!==game.nation&&!members.includes(n))
     .map(id=>({id,name:nationName(id)})).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
-  return `<form id="cheat-form"><p class="hint">Ручная аннексия для одиночной игры. Регион или вся держава переходит под вашу власть без затрат; ход при этом завершается. На карте частично аннексированные державы отмечены штриховкой.</p>
+  return `<form id="cheat-form"><p class="hint">Ручная аннексия для одиночной игры. Регион или вся держава переходит под вашу власть без затрат; ход при этом завершается. Аннексированные земли на карте получают цвет вашей державы, частично аннексированные — с штриховкой.</p>
     <label>Держава<select name="target">${options(targets)}</select></label>
     <label>Регион<select name="region"><option value="">Вся держава</option></select></label>
     <p class="hint" id="cheat-hint"></p><p class="error" role="alert"></p>
