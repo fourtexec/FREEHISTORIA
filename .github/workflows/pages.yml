@@ -9,7 +9,34 @@ concurrency:
   group: github-pages
   cancel-in-progress: false
 jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start API and check health
+        run: |
+          mkdir -p data
+          API_HOST=127.0.0.1 API_PORT=8787 DATA_DIR=./data node api/server.js > api.log 2>&1 &
+          echo $! > api.pid
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/v1/health; then
+              echo
+              echo "API is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "API failed to start"
+          cat api.log
+          exit 1
+      - name: Stop API
+        if: always()
+        run: kill "$(cat api.pid)" 2>/dev/null || true
   build:
+    needs: api
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
