@@ -1,6 +1,6 @@
 import {buildPayload} from './shared/provider.js';
 import {pick} from './shared/orders.js';
-import {relayRequest,account,accountOrder,accountOrders,accountChat,readVault,writeVault} from './store.js';
+import {relayRequest,account,accountOrder,accountOrders,accountChat,accountAdvisor,readVault,writeVault} from './store.js';
 import {unlocked,lock,createEnvelope,openEnvelope,reseal} from './vault.js';
 import {ensureKeys} from './keys.js';
 
@@ -142,4 +142,11 @@ export async function resolvePersonalChat(game,partner,text,transcript) {
   if(!cfg)throw Error('Разблокируйте ИИ-провайдера, чтобы отвечать за ИИ-державы.');
   if(!account)throw Error('Войдите в аккаунт, чтобы использовать ИИ-провайдера.');
   return (await accountChat(game,partner,text,transcript,cfg)).reply;
+}
+
+export async function resolvePersonalAdvisor(game,question,transcript) {
+  const cfg=provider();
+  if(!cfg)throw Error('Разблокируйте ИИ-провайдера, чтобы советник отвечал.');
+  if(!account)throw Error('Войдите в аккаунт, чтобы использовать ИИ-провайдера.');
+  return (await accountAdvisor(game,question,transcript,cfg)).reply;
 }

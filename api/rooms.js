@@ -6,7 +6,8 @@ import { randomBytes, randomUUID, randomInt } from 'node:crypto';
 import { newGame, playTurn, normalizeAction, annexTarget, nationName } from '../shared/game.js';
 import { gameDateYear } from '../shared/vendor/gameDates.js';
 import {matchFilter} from './accounts.js';
-import { envoyReply, interpretOrder } from './advisor.js';
+import { envoyReply, interpretOrder, advisorReply } from './advisor.js';
+import { ADVISOR_PARTNER } from '../shared/advisor.js';
 import {wrapRoomKey} from './room-keys.js';
 import {decryptState,decryptText,encryptState,encryptText,isKey,stateHasCiphertext} from './content.js';
 
@@ -82,6 +83,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
   const presence=new Map();
   const pendingBatches=new Map();
   const pendingChats=new Map();
+  const pendingAdvisors=new Map();
   // Ключ комнаты живёт только в памяти процесса. В SQLite попадают лишь
   // копии, завёрнутые в ECDH-ключи участников, и шифротекст.
   const roomKeys=new Map();
@@ -166,6 +168,15 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     entry.last=Date.now();
     events?.emit('ai',{room:entry.room,request:entry.request});
   }
+  function cleanAdvisors(room){
+    const cutoff=Date.now()-130000;
+    for(const [id,entry] of pendingAdvisors)if(entry.room===room&&entry.at<cutoff)pendingAdvisors.delete(id);
+  }
+  function emitAdvisor(entry,force=false){
+    if(!force&&entry.last&&Date.now()-entry.last<5000)return;
+    entry.last=Date.now();
+    events?.emit('ai',{room:entry.room,request:entry.request});
+  }
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); db.exec('COMMIT'); return result; }
@@ -203,6 +214,8 @@ export function roomService(db, catalog, accounts,messages,events=null) {
         processBatch(room);
         cleanChats(room);
         for(const entry of pendingChats.values())if(entry.room===room)emitChat(entry);
+        cleanAdvisors(room);
+        for(const entry of pendingAdvisors.values())if(entry.room===room)emitAdvisor(entry);
       }else for(const [batch,entry] of pendingBatches)if(entry.room===room)pendingBatches.delete(batch);
     }
   }
@@ -308,6 +321,15 @@ export function roomService(db, catalog, accounts,messages,events=null) {
     const player=state.players[seat];
     return {nation:player.nation,date:state.date,year:state.year,briefing:state.briefing||'',
       relations:player.relations||[],members:player.members||[],history:(state.history||[]).slice(-4)};
+  }
+  function advisorGame(state,seat){
+    const player=state.players[seat];
+    return {nation:player.nation,date:state.date,year:state.year,briefing:state.briefing||'',objective:state.objective,
+      treasury:player.treasury,stability:player.stability,influence:player.influence,
+      relations:player.relations||[],members:player.members||[],annexedRegions:player.annexedRegions||[],
+      roads:player.roads||0,academies:player.academies||0,
+      history:(state.history||[]).filter(entry=>entry.nation===player.nation).slice(-5),
+      news:(state.news||[]).filter(item=>item.nation===player.nation).slice(-5)};
   }
   function applyOrder(row,state,seat,text,ai,body=null){
     const player=state.players[seat];
@@ -528,6 +550,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       granted.delete(id);
       for(const [batch,entry] of pendingBatches)if(entry.room===id)pendingBatches.delete(batch);
       for(const [chat,entry] of pendingChats)if(entry.room===id)pendingChats.delete(chat);
+      for(const [advisor,entry] of pendingAdvisors)if(entry.room===id)pendingAdvisors.delete(advisor);
       events?.emit('deleted',id);
       return {ok:true,id};
     }
@@ -596,6 +619,39 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       }
       return list();
     }
+    if(operation==='advisor' && ['GET','POST'].includes(method)){
+      const state=readState(row),sender=state.players[seat].nation;
+      const chatKey=keyFor(id)||'';
+      if(keyedRoom(id)&&!chatKey)throw fail(423,'Разблокируйте ключ комнаты, чтобы прочитать переписку.');
+      const list=()=>messages.list('room',id,sender,ADVISOR_PARTNER)
+        .map(entry=>({...entry,text:decryptText(chatKey,entry.text)}));
+      const seal=text=>encryptText(chatKey,text);
+      if(method==='POST'){
+        const text=messageText(body.text);
+        if(state.billing==='host'&&seat!==0){
+          const limit=state.aiLimit??12;
+          const used=db.prepare('SELECT COUNT(*) AS n FROM room_ai WHERE room=? AND completed=1').get(id).n;
+          if(used>=limit)throw fail(409,'Лимит ИИ хозяина исчерпан.');
+          cleanAdvisors(id);
+          if([...pendingAdvisors.values()].filter(entry=>entry.room===id).length>=8)
+            throw fail(429,'Хозяин ещё не ответил на предыдущие вопросы.');
+          messages.append('room',id,sender,ADVISOR_PARTNER,seal(text));
+          const request={id:randomUUID(),kind:'advisor',revision:row.revision,sender,text,
+            transcript:list().map(entry=>({sender:entry.sender,text:entry.text})),
+            game:advisorGame(state,seat)};
+          const entry={room:id,request,at:Date.now(),last:0};
+          pendingAdvisors.set(request.id,entry);
+          emitAdvisor(entry,true);
+        }else{
+          let cfg=null;
+          if(body.provider!==undefined)cfg=providerConfig(body.provider);
+          const reply=await advisorReply(advisorGame(state,seat),text,list(),cfg);
+          messages.append('room',id,sender,ADVISOR_PARTNER,seal(text),seal(reply));
+        }
+        events?.emit('chat', id);
+      }
+      return list();
+    }
     if(operation==='ai'){
       if(method!=='POST')throw fail(405,'Метод не поддерживается.');
       if(seat!==0)throw fail(403,'ИИ-ответ может отправить только хозяин комнаты.');
@@ -654,7 +710,7 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       return {ok:true};
     }
     if (method!=='POST') throw fail(405,'Метод не поддерживается.');
-    if (operation!=='chat-ai' && row.revision!==body.revision) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
+    if (operation!=='chat-ai' && operation!=='advisor-ai' && row.revision!==body.revision) throw fail(409,'Комната уже обновлена. Проверьте очередь хода.');
     const state=readState(row);
     if (operation==='start') {
       if (seat!==0) throw fail(403,'Игру начинает создатель комнаты.');
@@ -727,6 +783,26 @@ export function roomService(db, catalog, accounts,messages,events=null) {
       const reply=typeof body.reply==='string'?body.reply.trim().slice(0,2000):'';
       if(!reply)throw fail(400,'Пустой ответ ИИ.');
       messages.append('room',id,entry.request.partner,entry.request.sender,encryptText(keyFor(id),reply));
+      db.prepare('INSERT OR REPLACE INTO room_ai(room,revision,created,completed) VALUES(?,?,?,1)')
+        .run(id,-Date.now()*1000-randomInt(0,1000),Date.now());
+      events?.emit('chat',id);
+      return {ok:true};
+    }
+    if (operation==='advisor-ai') {
+      if (method!=='POST') throw fail(405,'Метод не поддерживается.');
+      if (seat!==0) throw fail(403,'Ответ ИИ-советника отправляет хозяин комнаты.');
+      cleanAdvisors(id);
+      const request=typeof body.request==='string'?body.request:'';
+      const entry=pendingAdvisors.get(request);
+      if(!entry||entry.room!==id)throw fail(409,'Этот запрос уже обработан или устарел.');
+      pendingAdvisors.delete(request);
+      if(typeof body.error==='string'&&body.error.trim()){
+        events?.emit('chat',id);
+        return {ok:true};
+      }
+      const reply=typeof body.reply==='string'?body.reply.trim().slice(0,2000):'';
+      if(!reply)throw fail(400,'Пустой ответ ИИ.');
+      messages.append('room',id,ADVISOR_PARTNER,entry.request.sender,encryptText(keyFor(id),reply));
       db.prepare('INSERT OR REPLACE INTO room_ai(room,revision,created,completed) VALUES(?,?,?,1)')
         .run(id,-Date.now()*1000-randomInt(0,1000),Date.now());
       events?.emit('chat',id);

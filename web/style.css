@@ -1233,6 +1233,11 @@ main:has(.welcome) {width:100%;padding:0;margin:0}
 .secondary,#nation-results button{padding:8px 12px;border:1px solid currentColor;border-radius:7px;color:inherit;background:transparent}
 .secondary{margin:8px 0}.order-list{padding:0 0 0 20px;font-size:13px}.order-list:empty{display:none}
 .order-list button{float:right;color:inherit;font-size:17px;line-height:1}.order-list li{margin:5px 0}
+.turn-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto}
+.turn-actions .primary,.turn-actions .secondary{flex:1 1 150px;width:auto;margin:0}
+.turn-unavailable .secondary{margin-top:10px}
+.board-sheet #room-skip-ai{min-height:0;margin-top:12px;padding-top:12px;border-top:1px solid #26394c}
+.board-sheet #room-skip-ai .hint{margin-top:0}
 .transcript{max-height:32vh;overflow:auto;overflow-wrap:anywhere}.transcript p{padding:6px 9px;background:#152b40;border-radius:7px}.transcript b{display:block;color:white}
 #nation-results{display:grid;gap:5px;margin-top:10px}#nation-results button{text-align:left;border-color:var(--map-border)}
 @media(max-width:760px){.board-dock button{padding:7px}.board-dock button span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}}

@@ -1,12 +1,12 @@
-import {intervalOptions,planControls,bindPlan,setupBoardTools,showInvitation} from './strategy.js';
+import {intervalOptions,setupBoardTools} from './strategy.js';
 import {dateLabel} from './shared/calendar.js';
 import {board,bindBoard} from './board.js';
-import {actions, difficulties, objectives, nationName, yearName} from './shared/game.js';
+import {difficulties, objectives, nationName, yearName} from './shared/game.js';
 import {worldAt,gameWorld} from './shared/world.js';
 import {configure,apiUrl,freeOrders,roomRequest,requestId,account,saveSettings} from './store.js';
 import {icon} from './icons.js';
 import {roomSocket} from './room-socket.js';
-import {provider,resolvePersonalOrder,resolvePersonalOrders,resolvePersonalChat} from './provider.js';
+import {provider,resolvePersonalOrder,resolvePersonalOrders,resolvePersonalChat,resolvePersonalAdvisor} from './provider.js';
 import {drawMap} from './map.js';
 import {dossier} from './dossier.js';
 import {newsPanel} from './news.js';
@@ -53,7 +53,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       return;
     }
     if(!apiUrl()){connectMessage();return;}
-    main.innerHTML=`<div class="heading"><h1>Мультиплеер</h1><p>Одна карта и общие новости. Время продвигается после хода каждой державы.</p></div>
+    main.innerHTML=`<div class="heading"><h1>Мультиплеер</h1><p>Одна карта и общие новости. Время продвигается после ИИ-приказов каждой державы.</p></div>
       <div class="room-forms"><form id="host-form" class="panel"><h2>Новая комната</h2>
       <label>Название комнаты<input name="title" maxlength="100"></label><label>Ваше имя<input name="name" maxlength="40" required></label><label>Стартовый год<input name="year" type="number" min="-999999" max="999999" value="1453" required></label>
       <label>Держава<select name="nation" required></select></label>
@@ -267,6 +267,17 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
         }
         return;
       }
+      if(request.kind==='advisor'){
+        try{
+          const reply=await resolvePersonalAdvisor(request.game,request.text,request.transcript);
+          await roomRequest('/'+id+'/advisor-ai',{request:request.id,reply});
+        }catch(err){
+          const message=err.message||'Хозяин не смог ответить за советника.';
+          notify?.(message);
+          try{await roomRequest('/'+id+'/advisor-ai',{request:request.id,error:message});}catch{}
+        }
+        return;
+      }
       if(request.round<state.round||request.revision<state.revision)return;
       try{
         if(!provider())throw Error('Хозяин не разблокировал ключ в «ИИ-провайдер».');
@@ -282,6 +293,9 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
     function paint(){
       const oldChat=main.querySelector('#diplomatic-form');
       const chat=oldChat && !oldChat.closest('section').hidden?{partner:oldChat.elements.partner.value,text:oldChat.elements.message.value}:null;
+      const oldAdvisor=main.querySelector('#advisor-form');
+      const advisorOpen=Boolean(oldAdvisor&&!oldAdvisor.closest('section').hidden);
+      const advisorDraft=oldAdvisor?oldAdvisor.elements.question.value:'';
       const me=state.players[state.seat], active=state.players[state.active];
       const turn=state.phase==='playing' && state.active===state.seat;
       const seatNote=p=>p.left?' · вышел':p.pendingNation?' · выбирает державу':(state.phase==='playing'&&p===active?' · ходит':'');
@@ -291,7 +305,7 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const goal=state.objective&&state.objective!=='free'?'<p>Цель · '+esc(objectives[state.objective])+(me.achieved?' · выполнена':'')+'</p>':'';
       const policy=state.billing==='host'
         ? 'В этой комнате только ИИ-приказы. Игроки пишут сколько хотят; ничего не выполняется, пока хозяин не нажмёт «Пропустить время». Ключ в комнате не хранится.'
-        : !state.billing&&freeOrders?'Приказы обрабатывает серверная модель Ollama.':'ИИ-приказы оплачивает каждый своим ключом. Обычные действия бесплатны.';
+        : 'В этой комнате только ИИ-приказы. Каждый игрок оплачивает их своим ключом ИИ-провайдера.';
       if(state.phase==='lobby'){
         if(state.title)main.querySelector('h1').textContent=state.title;
         if(state.briefing||goal)$('room-status').insertAdjacentHTML('beforebegin','<p>'+esc(state.briefing)+'</p>'+goal);
@@ -316,12 +330,9 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const hostOnline=Boolean(state.hostOnline);
       const used=state.aiUsed??0,limit=state.aiLimit??12;
       const hostCanOrder=host&&!state.skipping&&used<limit;
-      const ai=host?hostCanOrder:(personal||(!state.billing&&freeOrders));
-      const orderLabel=personal?'Свой приказ · ваш ключ':'Свой приказ · Ollama';
-      const orderOption=!host&&ai?'<option value="order">'+orderLabel+'</option>':'';
-      const orderHint=host?'':ai?'':'<p class="hint">Свободные приказы недоступны: нет готового ИИ. Обычные действия остаются.</p>';
+      const freeAi=!host&&personal;
+      const orderHint=host||freeAi?'':'<p class="hint">ИИ-приказы в этой комнате оплачиваются вашим ключом. Настройте или разблокируйте ИИ-провайдера в меню сверху.</p>';
       const news=newsPanel(state.news,esc,'После ИИ-приказа или пропуска времени здесь появятся новости.');
-      const playable=[...Object.entries(actions).filter(([,a])=>!a.cheat),['annex',actions.annex]];
       let hostHint='';
       if(host&&!hostCanOrder&&!state.skipping){
         if(used>=limit)hostHint='Лимит ИИ хозяина исчерпан. Новые приказы недоступны.';
@@ -333,17 +344,20 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       const hostForm=host&&hostCanOrder?'<form id="room-turn"><label>ИИ-приказ<textarea name="text" maxlength="1000" placeholder="Опишите, что должна сделать страна..."></textarea></label><p class="hint">Приказы копятся: можно отправить сколько угодно. Ничего не выполняется, пока хозяин не нажмёт «Пропустить время».</p><p class="hint">'+executor+'</p><p class="error"></p><button type="submit" class="primary">Добавить приказ</button></form>':'';
       const hostSkip=host&&state.seat===0&&!state.skipping?'<form id="room-skip"><p class="hint">Когда все написали, запустите ИИ: он выполнит накопленные приказы и пропустит время.</p><p class="error"></p><button type="submit" class="primary" '+(!hostOnline||used>=limit?'disabled':'')+'>Пропустить время</button>'+
         (!hostOnline?'<p class="hint">Нет активного подключения хозяина по WebSocket. Пропуск станет доступен после восстановления связи.</p>':used>=limit?'<p class="hint">Лимит ИИ хозяина исчерпан.</p>':'')+'</form>':'';
-      const normalForm='<form id="room-turn"><label>Решение<select name="action">'+playable.map(([v,a])=>option(v,a.title)).join('')+orderOption+'</select></label><label id="room-target">Держава<select name="target"></select></label><label id="room-region" hidden>Регион<select name="region"><option value="">Вся держава</option></select></label><label id="room-order">Приказ<textarea name="text" maxlength="1000"></textarea></label><p id="room-effect" class="hint"></p>'+planControls+'<p class="error"></p><button type="submit" class="primary">Передать ход</button></form>';
+      const freeForm='<form id="room-turn"><label>ИИ-приказ<textarea name="text" maxlength="1000" placeholder="Опишите, что должна сделать страна..."></textarea></label><p class="hint">Приказ исполнит ИИ по вашему ключу, после чего ход перейдёт дальше.</p><p class="error"></p><button type="submit" class="primary">Выполнить приказ</button></form>'+'<form id="room-skip-ai"><p class="hint">Пропустить время без приказа: ИИ придумает новости и действия за период.</p><p class="error"></p><button type="submit" class="secondary">Пропустить время · ИИ</button></form>';
       const respawnForm=me.pendingNation
         ? '<form id="room-respawn"><h2>Выберите новую державу</h2><p class="hint">Вашу страну аннексировали. Возьмите свободную державу этого года или покиньте игру.</p>'+
           (aiPartners.length?'<label>Держава<select name="nation">'+aiPartners.map(n=>option(n,nationName(n))).join('')+'</select></label><p class="error"></p><button type="submit" class="primary">Играть за эту державу</button>':'<p class="hint">Свободных держав не осталось.</p>')+
           (state.seat===0?'<p class="hint">Создатель не может выйти: удалите комнату в списке «Ваши комнаты».</p>':'<button type="button" id="room-leave">Покинуть игру</button>')+
           '</form>'
         : '';
+      const freeControls=state.skipping?'':turn
+        ?(freeAi?freeForm:'<p class="hint">Подключите ИИ-провайдера, чтобы сделать ход.</p>')
+        :'<p class="hint">Очередь обновляется автоматически.</p>';
       const turnControls=me.left?'<p class="hint">Вы вышли из игры. Комната остаётся доступной для наблюдения.</p>'
         :me.pendingNation?respawnForm
         :host?((hostForm+hostSkip)||(hostHint?'<p class="hint">'+hostHint+'</p>':''))
-        :(state.skipping?'':turn?normalForm:'<p>Очередь обновляется автоматически.</p>');
+        :freeControls;
       const statusLine=me.left?'<p><b>Вы вышли из игры</b></p>'
         :me.pendingNation?'<p><b>Вашу державу аннексировали</b> · выберите новую страну или покиньте игру</p>'
         :host?'<p><b>'+(state.skipping?'Пропуск времени':turn?'Ваш ход':active?'Ход '+esc(active.name):'Ожидание выбора державы')+'</b>'+(state.skipping?'':' · приказы можно писать заранее')+'</p>'
@@ -358,12 +372,21 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
       dossier($('room-dossier'),world,me.nation);
       let focus;
       const inspect=target=>{dossier($('room-dossier'),world,target);show('country');};
+      const advisorAvailable=host&&state.seat!==0?used<limit:Boolean(personal||freeOrders);
+      const advisorHint=host&&state.seat!==0
+        ?(used>=limit?'Лимит ИИ хозяина исчерпан: советник недоступен.':'Вопрос советнику выполнит ИИ хозяина за его счёт.')
+        :advisorAvailable?'':'Подключите или разблокируйте ИИ-провайдера, чтобы советник отвечал.';
       refreshChat=setupBoardTools(main,{game:{...game,id},catalog,room:true,nations:gameWorld(state,catalog).nations,provider:provider(),
         hostAnswers:state.billing==='host',
-        partners:state.players.filter(p=>p!==me).map(p=>p.nation),aiPartners,onFind:n=>{focus?.(n);inspect(n);}});
+        partners:state.players.filter(p=>p!==me).map(p=>p.nation),aiPartners,onFind:n=>{focus?.(n);inspect(n);},
+        advisor:{available:advisorAvailable,hint:advisorHint}});
       if(chat){
-        const form=$('diplomatic-form');form.elements.partner.value=chat.partner;form.elements.message.value=chat.text;show('chat');refreshChat();
+        const form=$('diplomatic-form');form.elements.partner.value=chat.partner;form.elements.message.value=chat.text;show('chat');
       }
+      if(advisorOpen){
+        $('advisor-form').elements.question.value=advisorDraft;show('advisor');
+      }
+      if(chat||advisorOpen)refreshChat();
       drawMap($('room-map'),game,inspect).then(fn=>{focus=fn;}).catch(()=>{if(current())$('room-status').textContent='Карту не удалось загрузить.';});
       const turnForm=$('room-turn');
       onSubmit('room-respawn',async f=>{
@@ -390,67 +413,23 @@ export function multiplayer({main,catalog,esc,settings,openAccount,notify,curren
         });
         return;
       }
-      if(!turn)return;
-      const f=turnForm.elements;
-      function fillAnnexTargets(){
-        const taken=new Set([me.nation,...state.players.flatMap(p=>p.members||[])]);
-        const nations=(gameWorld(state,catalog).nations||[]).filter(n=>!taken.has(n)).sort((a,b)=>nationName(a).localeCompare(nationName(b),'ru'));
-        f.target.replaceChildren();
-        for(const nation of nations)f.target.add(new Option(nationName(nation),nation));
-      }
-      function fillRegions(nation){
-        f.region.replaceChildren(new Option('Вся держава',''));
-        const taken=new Set();
-        for(const player of state.players)for(const entry of player.annexedRegions||[]){
-          if(entry&&entry.from===nation&&typeof entry.region==='string')taken.add(entry.region.toLocaleLowerCase('ru'));
-        }
-        const names=new Set();
-        for(const row of gameWorld(state,catalog).records||[]){
-          if(row.nation!==nation)continue;
-          for(const name of row.regions||[])if(name&&!taken.has(name.toLocaleLowerCase('ru')))names.add(name);
-        }
-        for(const name of [...names].sort((a,b)=>a.localeCompare(b,'ru')))f.region.add(new Option(name,name));
-        f.region.disabled=!names.size;
-      }
-      const sync=()=>{
-        if(!ai&&f.action.value==='order')f.action.value=playable[0][0];
-        const action=f.action.value;
-        if(!ai)f.text.value='';
-        const needsTarget=['diplomacy','unite','annex'].includes(action);
-        $('room-target').hidden=!needsTarget;f.target.required=needsTarget;
-        $('room-region').hidden=action!=='annex';
-        $('room-order').hidden=action!=='order';f.text.required=action==='order';
-        if(action==='annex'){
-          fillAnnexTargets();
-          fillRegions(f.target.value);
-        }else if(needsTarget){
-          f.region.disabled=true;f.region.replaceChildren(new Option('Вся держава',''));
-          const used=state.players.flatMap(p=>p.members);
-          if(action==='unite')used.push(...state.players.map(p=>p.nation));
-          fillCountries(f.target,state.startYear,[...used,me.nation],state);
-        }else{
-          f.target.replaceChildren();
-          f.region.disabled=true;f.region.replaceChildren(new Option('Вся держава',''));
-        }
-        $('room-effect').textContent=actions[action]?.detail||(action==='order'?'ИИ предложит действие, которое проверит сервер.':'');
-      };
-      f.target.onchange=()=>{if(f.action.value==='annex')fillRegions(f.target.value);};
-      f.action.onchange=sync;sync();
-      showInvitation($('room-turn'),me,esc);
-      const planner=bindPlan($('room-turn'),'fh.room.plan.'+id+'.'+state.revision,()=>({action:f.action.value,target:f.target.value,...(f.action.value==='annex'&&f.region.value?{region:f.region.value}:{}),text:f.action.value==='order'?f.text.value:''}));
       onSubmit('room-turn',async f=>{
         const revision=state.revision;
-        let order=planner.order();
-        const aiOrder=order.action==='order';
         if(!current()||revision!==state.revision)throw Error('Очередь хода изменилась.');
-        if(order.action==='order'){
-          if(provider())order=await resolvePersonalOrder(game,order,catalog);
-          else if(!state.billing&&freeOrders){/* серверный Ollama истолкует приказ */}
-          else throw Error('Подключите ИИ-провайдера или разблокируйте ключ.');
-        }
+        if(!provider())throw Error('Подключите или разблокируйте ИИ-провайдера.');
+        const text=f.text.value.trim();
+        if(!text)throw Error('Введите ИИ-приказ.');
+        let order=await resolvePersonalOrder(game,{action:'order',text,interval:state.interval,expectedTurn:state.round},catalog);
         if(!current()||revision!==state.revision)throw Error('Очередь хода изменилась.');
-        const wantsNews=aiOrder||order.action==='annex'||(order.action==='plan'&&(order.orders||[]).some(item=>item?.action==='annex'));
-        await send('turns',order,wantsNews);planner.clear();
+        await send('turns',order,true);
+      });
+      onSubmit('room-skip-ai',async()=>{
+        const revision=state.revision;
+        if(!current()||revision!==state.revision)throw Error('Очередь хода изменилась.');
+        if(!provider())throw Error('Подключите или разблокируйте ИИ-провайдера.');
+        const order=await resolvePersonalOrder(game,{action:'skip',interval:state.interval,expectedTurn:state.round},catalog);
+        if(!current()||revision!==state.revision)throw Error('Очередь хода изменилась.');
+        await send('turns',order,true);
       });
     }
     paint();

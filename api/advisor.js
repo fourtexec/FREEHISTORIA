@@ -1,5 +1,6 @@
 import {buildPayload} from '../shared/provider.js';
 import {batchPrompt,orderPrompt,parseOrder,parseSkip,pick,skipPrompt} from '../shared/orders.js';
+import {advisorPrompt} from '../shared/advisor.js';
 import {providerRelay} from './relay.js';
 import { gameWorld } from '../shared/world.js';
 import { actions, nationName, normalizeAction } from '../shared/game.js';
@@ -88,4 +89,29 @@ export async function envoyReply(game,partner,text,transcript,cfg=null){
     if(typeof answer!=='string'||!answer.trim())throw Error();
     return answer.trim().slice(0,2000);
   }catch{throw Object.assign(Error('Модель не ответила. Повторите сообщение.'),{status:503});}
+}
+
+export async function advisorReply(game,question,transcript=[],cfg=null){
+  const prompt=advisorPrompt(game,question,transcript);
+  if(cfg){
+    const {url,headers,body,path}=buildPayload(cfg,prompt);
+    let answer;
+    try{answer=pick(await providerRelay({url,headers,body}),path);}
+    catch(err){throw Object.assign(Error(err?.message||'Провайдер не ответил. Повторите вопрос или проверьте ключ.'),{status:err?.status||502});}
+    if(typeof answer!=='string'||!answer.trim())throw Object.assign(Error('Провайдер не вернул текст совета.'),{status:502});
+    return answer.trim().slice(0,2000);
+  }
+  if(!process.env.OLLAMA_MODEL)throw Object.assign(Error('Чат с ИИ-советником доступен только с моделью. Настройте ИИ-провайдера.'),{status:422});
+  try{
+    const response=await fetch(new URL('/api/chat',process.env.OLLAMA_URL||'http://127.0.0.1:11434'),{
+      method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(CHAT_TIMEOUT),
+      body:JSON.stringify({model:process.env.OLLAMA_MODEL,stream:false,options:{num_predict:500},messages:[
+        {role:'system',content:'Ты ИИ-советник правителя в исторической стратегии. Отвечай кратко на русском и не меняй состояние игры.'},
+        {role:'user',content:prompt}]})
+    });
+    if(!response.ok)throw Error();
+    const answer=(await response.json()).message?.content;
+    if(typeof answer!=='string'||!answer.trim())throw Error();
+    return answer.trim().slice(0,2000);
+  }catch{throw Object.assign(Error('Модель не ответила. Повторите вопрос.'),{status:503});}
 }

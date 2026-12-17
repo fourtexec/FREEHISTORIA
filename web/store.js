@@ -1,4 +1,5 @@
 import {messageText} from './shared/diplomacy.js';
+import {ADVISOR_PARTNER} from './shared/advisor.js';
 import { newGame, playTurn } from './shared/game.js';
 import {lock as lockVault,restore as restoreVault,unlocked} from './vault.js';
 
@@ -56,6 +57,12 @@ export function accountChat(game,partner,text,transcript,provider){
   const {year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history,briefing,date}=game;
   return request('/chat',{game:{year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history,briefing,date},partner,text,transcript,provider},'me');
 }
+export function accountAdvisor(game,question,transcript,provider){
+  const {year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history,briefing,date,objective,roads,academies,news}=game||{};
+  const body={game:{year,mapYear,mapSource,nation,members,relations,treasury,stability,influence,annexedRegions,history,briefing,date,objective,roads,academies,news},question,transcript};
+  if(provider)body.provider=provider;
+  return request('/advisor',body,'me');
+}
 export async function readVault(){return (await request('/vault',undefined,'me')).envelope;}
 export async function writeVault(envelope){return (await request('/vault',{envelope},'me')).envelope;}
 export async function readPublicKey(){return (await request('/key',undefined,'me')).publicKey;}
@@ -98,7 +105,7 @@ async function request(path, body, resource='campaigns', method, key) {
   let response;
   try {
     response = await fetch(endpoint + '/v1/' + resource + path, {
-      method: method || (body ? 'POST' : 'GET'), signal: AbortSignal.timeout(['order','skip'].includes(body?.action)||path.includes('/chat')||path==='/order'||resource==='provider'?130000:10000),
+      method: method || (body ? 'POST' : 'GET'), signal: AbortSignal.timeout(['order','skip'].includes(body?.action)||path.includes('/chat')||path.includes('/advisor')||path==='/order'||resource==='provider'?130000:10000),
       headers: {...(session?{Authorization:'Bearer '+session}:{}), ...(body ? {'Content-Type':'application/json'} : {}), ...(content?{'X-Content-Key':content}:{})},
       body: body ? JSON.stringify(body) : undefined
     });
@@ -166,6 +173,23 @@ export async function conversation(game,partner,text,room=false,provider=null){
   if(room)return roomRequest(path,body);
   if(remoteGames())return request(path,body);
   throw Error('Чат с державами доступен только с моделью. Подключите сервер и настройте ИИ-провайдера.');
+}
+const localAdvisorKey=game=>prefix+'advisor.'+endpoint+'.'+(account?.id||'guest')+'.'+game.id;
+export async function advisor(game,text,room=false,provider=null){
+  const body=text===undefined?undefined:{text:messageText(text),...(provider?{provider}:{})};
+  if(room)return roomRequest('/'+encodeURIComponent(game.id)+'/advisor',body);
+  if(remoteGames())return request('/'+encodeURIComponent(game.id)+'/advisor',body);
+  const key=localAdvisorKey(game);
+  let entries=[];
+  try{const stored=JSON.parse(sessionStorage.getItem(key)||'[]');if(Array.isArray(stored))entries=stored;}catch{}
+  if(text===undefined)return entries;
+  if(!account)throw Error('Войдите в аккаунт, чтобы спросить ИИ-советника в локальной кампании.');
+  if(!provider)throw Error('Разблокируйте или настройте ИИ-провайдера, чтобы советник отвечал.');
+  const question=messageText(text);
+  const result=await accountAdvisor(game,question,entries.slice(-20),provider);
+  const next=[...entries,{id:Date.now(),sender:game.nation,text:question},{id:Date.now()+1,sender:ADVISOR_PARTNER,text:result.reply}];
+  sessionStorage.setItem(key,JSON.stringify(next.slice(-100)));
+  return next;
 }
 
 export const presetRequest=(path='',body)=>request(path,body,'presets');

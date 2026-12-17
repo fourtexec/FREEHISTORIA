@@ -23,6 +23,7 @@ const shapes = {
   source:'<path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18"/>',
   plus:'<path d="M12 4v16M4 12h16"/>', menu:'<path d="M3 5h18M3 12h18M3 19h18"/>',
   pin:'<path d="M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/>',
-  wand:'<path d="m15 4 5 5M4 20 17 7l-3-3L1 17l3 3Z"/><path d="m14 8 2 2M19 2v3m-1.5-1.5h3"/>'
+  wand:'<path d="m15 4 5 5M4 20 17 7l-3-3L1 17l3 3Z"/><path d="m14 8 2 2M19 2v3m-1.5-1.5h3"/>',
+  advisor:'<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.6 1 2.5h6c0-.9.2-1.7 1-2.5A6 6 0 0 0 12 3Z"/>'
 };
 export const icon = (id,size=18) => '<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+shapes[id]+'</svg>';

@@ -1,6 +1,6 @@
 import {workshop} from './workshop.js';
 import {dateLabel} from './shared/calendar.js';
-import {intervalOptions,planControls,bindPlan,setupBoardTools,showInvitation} from './strategy.js';
+import {intervalOptions,setupBoardTools} from './strategy.js';
 import {accountDialog} from './account.js';
 import {account,restoreAccount,applyTheme,setTheme,theme} from './store.js';
 import {board,bindBoard} from './board.js';
@@ -8,7 +8,7 @@ import {multiplayer} from './multiplayer.js';
 import {provider,providerSettings,resolvePersonalOrder} from './provider.js';
 import {worldAt,gameWorld} from './shared/world.js';
 import {dossier} from './dossier.js';
-import { actions, difficulties, mapYearFor, nationName, scenarios, validateYear, yearName } from './shared/game.js';
+import { difficulties, mapYearFor, nationName, scenarios, validateYear, yearName } from './shared/game.js';
 import { requestId as makeId, apiUrl, configure, createGame, deleteGame, freeOrders, refreshCapabilities, initStore, listGames, nextTurn, readGame, remoteGames } from './store.js';
 import { icon } from './icons.js';
 import { drawMap } from './map.js';
@@ -46,18 +46,6 @@ async function connectionStatus() {
     try { await refreshCapabilities(); if (url===apiUrl()) status='online'; } catch { if (url===apiUrl()) status='offline'; }
   } else status='local';
   chrome(activePage);
-  const action=$('action'),ai=Boolean(provider()||(freeOrders&&remoteGames()));
-  if(action){
-    for(const value of ['order','skip']){
-      const option=action.querySelector('[value="'+value+'"]');
-      if(option&&!ai)option.remove();
-      else if(option)option.textContent=value==='order'?'Свой приказ · ИИ':'Пропустить время · ИИ';
-    }
-    if(!ai&&['order','skip'].includes(action.value)){
-      action.value=action.options[0]?.value||'';
-      $('orderText').hidden=true;$('orderText').value='';$('orderText').required=false;
-    }
-  }
 }
 function openAccount(){
   accountDialog({open:dialogBody,settings:()=>settings(true),done:()=>{dialog.close();applyTheme();route();}});
@@ -238,63 +226,33 @@ function atlas(startYear) {
   };
   $('atlasForm').onsubmit=e=>{e.preventDefault();render();};render();
 }
-function cheatForm(game){
-  const world=gameWorld(game,catalog),members=game.members||[];
-  const targets=world.nations.filter(n=>n!==game.nation&&!members.includes(n))
-    .map(id=>({id,name:nationName(id)})).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
-  return `<form id="cheat-form"><p class="hint">Ручная аннексия для одиночной игры. Регион или вся держава переходит под вашу власть без затрат; ход при этом завершается. Аннексированные земли на карте получают цвет вашей державы, частично аннексированные — с штриховкой.</p>
-    <label>Держава<select name="target">${options(targets)}</select></label>
-    <label>Регион<select name="region"><option value="">Вся держава</option></select></label>
-    <p class="hint" id="cheat-hint"></p><p class="error" role="alert"></p>
-    <button class="primary" ${targets.length?'':'disabled'}>Аннексировать</button></form>`;
-}
-function bindCheat(game,id){
-  const form=$('cheat-form');if(!form)return;
-  const target=form.elements.target,region=form.elements.region,hint=$('cheat-hint'),error=form.querySelector('.error'),button=form.querySelector('button');
-  const regions=new Map(),taken=new Set((game.annexedRegions||[]).filter(entry=>entry&&typeof entry.region==='string').map(entry=>entry.from+'\u0000'+entry.region.toLocaleLowerCase('ru')));
-  for(const row of gameWorld(game,catalog).records){
-    if(!regions.has(row.nation))regions.set(row.nation,new Set());
-    for(const name of row.regions||[])if(name&&!taken.has(row.nation+'\u0000'+name.toLocaleLowerCase('ru')))regions.get(row.nation).add(name);
-  }
-  const sync=()=>{
-    region.replaceChildren(new Option('Вся держава',''));
-    const list=[...(regions.get(target.value)||[])].sort((a,b)=>a.localeCompare(b,'ru'));
-    for(const name of list)region.add(new Option(name,name));
-    hint.textContent=list.length?'Можно выбрать регион или аннексировать всю державу.':'У этой державы нет списка регионов — доступна аннексия целиком.';
-  };
-  target.onchange=sync;sync();
-  form.onsubmit=async e=>{
-    e.preventDefault();if(!target.value)return;
-    button.disabled=true;error.textContent='';
-    try{
-      await nextTurn(id,{action:'annex',target:target.value,...(region.value?{region:region.value}:{}),interval:$('interval')?.value||'year',expectedTurn:game.turn},catalog);
-      await route();
-    }catch(err){error.textContent=err.message;if(err.message.includes('обновлена')){await route();notify(err.message);}}
-    finally{button.disabled=false;}
-  };
-}
 async function campaign(id,version) {
   main.innerHTML='<p>Загрузка кампании…</p>';
   const game=await readGame(id);if(version!==renderId)return;
   const name=esc(nationName(game.nation));
   const news=newsPanel(game.news,esc,'После ИИ-приказа здесь появятся новости.');
-  const ai=Boolean(provider()||(freeOrders&&remoteGames()));
-  const playable=Object.entries(actions).filter(([,a])=>!a.cheat);
-  const aiOptions=ai?'<option value="order">Свой приказ · ИИ</option><option value="skip">Пропустить время · ИИ</option>':'';
-  const turn='<form id="turnForm" ><p class="hint">Решение на '+yearName(game.year)+'</p><label for="action">Действие</label><select id="action">'+playable.map(([key,a])=>'<option value="'+key+'">'+a.title+'</option>').join('')+aiOptions+'</select>'+(ai?'':'<p class="hint">Свободные приказы и пропуск времени недоступны: ИИ не подключён. <button type="button" id="ai-setup" class="text-action">Настроить или разблокировать ключ</button></p>')+'<textarea id="orderText" aria-label="Свободный приказ" maxlength="1000" rows="4" placeholder="Ваш приказ…" hidden></textarea><p class="hint" id="effect"></p><p class="ai-status" id="turn-ai-status" role="status" aria-live="polite" hidden><i aria-hidden="true"></i><span></span></p><div id="targetField"><label for="target">Держава</label><select id="target">'+options(nationOptions(game.startYear,game))+'</select><small id="relation"></small></div>'+planControls+'<label>Продвинуть время<select id="interval">'+intervalOptions+'</select></label><p class="error" role="alert"></p><button type="submit" class="primary">Завершить ход '+arrow+'</button></form>';
+  const remote=Boolean(remoteGames());
+  const personalAi=Boolean(provider()&&account);
+  const ai=Boolean((remote&&freeOrders)||personalAi);
+  const turn=ai
+    ? `<form id="turnForm">
+        <p class="hint">Решение на ${yearName(game.year)}. Все действия исполняет ИИ по вашему приказу.</p>
+        <label for="orderText">ИИ-приказ</label>
+        <textarea id="orderText" maxlength="1000" rows="4" placeholder="Опишите, что должна сделать держава…"></textarea>
+        <p class="hint" id="effect">ИИ истолкует приказ как торговлю, реформу, дипломатию, унию, аннексию или пропуск времени.</p>
+        <p class="ai-status" id="turn-ai-status" role="status" aria-live="polite" hidden><i aria-hidden="true"></i><span></span></p>
+        <label>Продвинуть время<select id="interval">${intervalOptions}</select></label>
+        <p class="error" role="alert"></p>
+        <div class="turn-actions"><button type="submit" class="primary">Выполнить приказ ${arrow}</button><button type="button" id="skipTurn" class="secondary">Пропустить время · ИИ</button></div>
+      </form>`
+    : '<div class="turn-unavailable"><p class="hint">ИИ не подключён: приказы и пропуск времени недоступны. Настройте или разблокируйте ИИ-провайдера.</p><button type="button" id="ai-setup" class="secondary">Настроить ИИ</button></div>';
   const stats=[['Казна',game.treasury],['Стабильность',game.stability],['Влияние',game.influence],['Дороги',game.roads||0],['Академии',game.academies||0]].map(([l,n])=>'<div><small>'+l+'</small><strong>'+n+'</strong></div>').join('');
-  main.innerHTML=board({name,date:dateLabel(game.date,game.year),summary:(game.title?esc(game.title)+' · ':'')+'Ход '+game.turn,turn,stats,news,cheats:cheatForm(game)});
+  main.innerHTML=board({name,date:dateLabel(game.date,game.year),summary:(game.title?esc(game.title)+' · ':'')+'Ход '+game.turn,turn,stats,news});
   const show=bindBoard(main);
   if(openNewsAfterTurn){openNewsAfterTurn=false;show('news');}
-  bindCheat(game,id);
   $('ai-setup')?.addEventListener('click',()=>providerSettings(dialogBody,()=>{dialog.close();route();notify('Настройки ИИ обновлены.');},()=>route()));
-  const sync=()=>{if(!ai&&['order','skip'].includes($('action').value))$('action').value=playable[0][0];const action=$('action').value;$('orderText').hidden=action!=='order';$('orderText').required=action==='order';if(action!=='order')$('orderText').value='';$('effect').textContent=actions[action]?.detail || (action==='order'?'Модель истолкует приказ как торговлю, реформу, посольство, унию или аннексию.':action==='skip'?'ИИ придумает новости и действия за пропущенный период; они будут обработаны как ход.':'');$('targetField').hidden=!['diplomacy','unite'].includes(action);$('relation').textContent='Текущие отношения · '+(game.relations.find(r=>r.nation===$('target').value)?.value ?? 25)+' / 100';};
-  $('action').onchange=sync;$('target').onchange=sync;sync();
-  showInvitation($('turnForm'),game,esc);
-  const getOrder=()=>({action:$('action').value,target:$('target').value,text:$('action').value==='order'?$('orderText').value:''});
-  const planner=bindPlan($('turnForm'),'fh.plan.'+id+'.'+game.turn,getOrder);
-  $('turnForm').onsubmit=async e=>{
-    e.preventDefault();const form=e.target;const btn=form.querySelector('[type=submit]');btn.disabled=true;
+  if(ai){
+    const form=$('turnForm'),submit=form.querySelector('[type=submit]'),skip=$('skipTurn'),error=form.querySelector('.error');
     const aiStatus=$('turn-ai-status');
     const showAiStatus=text=>{
       if(!aiStatus)return;
@@ -302,27 +260,48 @@ async function campaign(id,version) {
       const label=aiStatus.querySelector('span');
       if(label)label.textContent=text;
     };
-    try {
-      const chosen={...planner.order(),interval:$('interval').value,expectedTurn:game.turn};
-      showAiStatus(chosen.action==='skip'?'ИИ обрабатывает пропуск времени…':chosen.action==='order'?'ИИ истолковывает приказ…':'');
-      const order=await resolvePersonalOrder(game,chosen,catalog);
-      const wantsNews=chosen.action==='order'||chosen.action==='skip'||order.action==='plan';
-      await nextTurn(id,order,catalog);
-      if(wantsNews)openNewsAfterTurn=true;
-      planner.clear();await route();
+    async function play(chosen){
+      submit.disabled=true;skip.disabled=true;
+      try{
+        showAiStatus(chosen.action==='skip'?'ИИ обрабатывает пропуск времени…':'ИИ истолковывает приказ…');
+        const order=await resolvePersonalOrder(game,chosen,catalog);
+        const wantsNews=chosen.action==='order'||chosen.action==='skip'||order.action==='plan';
+        await nextTurn(id,order,catalog);
+        if(wantsNews)openNewsAfterTurn=true;
+        await route();
+      }catch(err){
+        showAiStatus('');
+        error.textContent=err.message;
+        if(err.message.includes('обновлена')){await route();notify(err.message);}
+      }finally{
+        showAiStatus('');
+        if(form.isConnected){submit.disabled=false;skip.disabled=false;}
+      }
     }
-    catch(err){showAiStatus('');form.querySelector('.error').textContent=err.message;if(err.message.includes('обновлена')){await route();notify(err.message);}}finally{showAiStatus('');btn.disabled=false;}
-  };
+    form.onsubmit=e=>{
+      e.preventDefault();
+      const text=$('orderText').value.trim();
+      if(!text){error.textContent='Введите ИИ-приказ.';return;}
+      error.textContent='';
+      play({action:'order',text,interval:$('interval').value,expectedTurn:game.turn});
+    };
+    skip.onclick=()=>{error.textContent='';play({action:'skip',interval:$('interval').value,expectedTurn:game.turn});};
+  }
   const historic=worldAt(game.year,catalog);
   dossier($('game-dossier'),historic,game.nation,game);
   let focus;
   function inspect(target){
     if(version!==renderId)return;
     dossier($('game-dossier'),historic,target,game);show('country');
-    if([...$('target').options].some(o=>o.value===target)){$('target').value=target;sync();}
   }
   const nations=gameWorld(game,catalog).nations;
-  setupBoardTools(main,{game,catalog,nations,partners:nations.filter(n=>n!==game.nation&&!game.members.includes(n)),onFind:n=>{focus?.(n);inspect(n);},chat:ai&&Boolean(remoteGames()),provider:provider()});
+  const advisorAvailable=remote?ai:Boolean(account&&provider());
+  const advisorHint=advisorAvailable?'':remote
+    ?'Настройте или разблокируйте ИИ-провайдера, чтобы советник отвечал.'
+    :!account||!apiUrl()
+      ?'Войдите в аккаунт и настройте ИИ-провайдера, чтобы советник отвечал в локальной кампании.'
+      :'Разблокируйте или настройте ИИ-провайдера, чтобы советник отвечал.';
+  setupBoardTools(main,{game,catalog,nations,partners:nations.filter(n=>n!==game.nation&&!game.members.includes(n)),onFind:n=>{focus?.(n);inspect(n);},chat:ai&&remote,provider:provider(),advisor:{available:advisorAvailable,hint:advisorHint}});
   focus=await drawMap($('map'),game,inspect);
 }
 async function route() {
